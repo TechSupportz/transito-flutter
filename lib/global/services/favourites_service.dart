@@ -2,6 +2,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:transito/global/services/user_provisioning_service.dart';
 import 'package:transito/models/favourites/favourite.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 class FavouritesService {
   final CollectionReference _favouritesCollection = FirebaseFirestore.instance.collection(
@@ -64,9 +65,12 @@ class FavouritesService {
         .update({
           'favouritesList': FieldValue.arrayUnion([favourite.toJson()]),
         })
-        .then(
-          (_) => debugPrint('✔️ Added ${favourite.busStopCode} to favourites'),
-        )
+        .then((_) {
+          debugPrint('✔️ Added ${favourite.busStopCode} to favourites');
+          AnalyticsService.capture('favourite_added', {
+            'service_count': favourite.services.length,
+          });
+        })
         .catchError(
           (error) => debugPrint('❌ Error adding favourite to Firestore: $error'),
         );
@@ -89,9 +93,10 @@ class FavouritesService {
         .update({
           'favouritesList': favouritesList.map((element) => element.toJson()).toList(),
         })
-        .then(
-          (_) => debugPrint('✔️ Removed $busStopCode from favourites'),
-        )
+        .then((_) {
+          debugPrint('✔️ Removed $busStopCode from favourites');
+          AnalyticsService.capture('favourite_removed');
+        })
         .catchError(
           (error) => debugPrint('❌ Error removing favourite from Firestore: $error'),
         );

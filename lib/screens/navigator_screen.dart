@@ -6,6 +6,7 @@ import 'package:material_symbols_icons/symbols.dart';
 import "package:native_glass_navbar/native_glass_navbar.dart";
 import 'package:provider/provider.dart';
 import 'package:transito/global/providers/common_provider.dart';
+import 'package:transito/global/services/analytics_service.dart';
 import 'package:transito/screens/favourites/favourites_screen.dart';
 import 'package:transito/screens/main/mrt_map_screen.dart';
 import 'package:transito/screens/main/nearby_screen.dart';
@@ -23,8 +24,19 @@ class NavigatorScreen extends StatefulWidget {
   State<NavigatorScreen> createState() => _NavigatorScreenState();
 }
 
-class _NavigatorScreenState extends State<NavigatorScreen> {
+class _NavigatorScreenState extends State<NavigatorScreen> with RouteAware {
+  /// Screen names reported to analytics for each tab, matching the tab screens' class names.
+  static const List<String> _pageScreenNames = [
+    'NearbyScreen',
+    'FavouritesScreen',
+    'MapSearchScreen',
+  ];
+
   int _pageIndex = 0;
+
+  /// The route this screen is subscribed to for analytics; `null` while not tracked, such as
+  /// inside the quick start tour's own navigator.
+  ModalRoute<dynamic>? _trackedRoute;
 
   final NearbyScreenController _nearbyScreenController = NearbyScreenController();
   final FavouritesScreenController _favouritesScreenController = FavouritesScreenController();
@@ -50,6 +62,31 @@ class _NavigatorScreenState extends State<NavigatorScreen> {
     if (_pageIndex == 1) {
       _pages[1] = _createPage(1);
     }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final ModalRoute<dynamic>? route = ModalRoute.of(context);
+    final bool isAppRoute = route?.navigator == Navigator.maybeOf(context, rootNavigator: true);
+    final ModalRoute<dynamic>? trackedRoute = isAppRoute ? route : null;
+    if (trackedRoute == _trackedRoute) return;
+
+    AnalyticsService.observer?.unsubscribe(this);
+    _trackedRoute = trackedRoute;
+    // Subscribing calls didPush, which reports the opening tab
+    if (trackedRoute != null) AnalyticsService.observer?.subscribe(this, trackedRoute);
+  }
+
+  @override
+  void didPush() => _reportPage();
+
+  @override
+  void didPopNext() => _reportPage();
+
+  void _reportPage() {
+    if (_trackedRoute == null) return;
+    AnalyticsService.screen(_pageScreenNames[_pageIndex]);
   }
 
   Widget _createPage(int index) {
@@ -78,6 +115,7 @@ class _NavigatorScreenState extends State<NavigatorScreen> {
     for (int page = 0; page < _pageActivity.length; page++) {
       _pageActivity[page].value = page == index;
     }
+    _reportPage();
 
     final QuickStartTargetRegistry? tutorial = QuickStartTargetScope.maybeOf(context);
     if (index == 0) {
@@ -96,6 +134,7 @@ class _NavigatorScreenState extends State<NavigatorScreen> {
 
   @override
   void dispose() {
+    AnalyticsService.observer?.unsubscribe(this);
     for (final ValueNotifier<bool> activity in _pageActivity) {
       activity.dispose();
     }

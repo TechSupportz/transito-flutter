@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:transito/global/services/api_exceptions.dart';
 import 'package:transito/global/services/transito_api_service.dart';
 import 'package:transito/models/api/transito/announcements.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 /// A dependency whose unavailability is detected on this device as an Outage.
 enum OutageSource { lta, nus, server }
@@ -212,6 +213,7 @@ class AlertsProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   bool _raise(OutageSource source) {
     if (!_outages.add(source)) return false;
+    AnalyticsService.capture('outage_detected', {'source': source.name});
 
     final DateTime? lastRefreshAt = _lastRefreshAt;
     if (lastRefreshAt == null || _clock().difference(lastRefreshAt) >= outageRefreshCooldown) {

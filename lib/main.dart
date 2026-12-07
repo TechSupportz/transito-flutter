@@ -12,12 +12,12 @@ import 'package:flutter_skeleton_ui/flutter_skeleton_ui.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:form_builder_validators/localization/l10n.dart';
 import 'package:is_first_run/is_first_run.dart';
-import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:provider/provider.dart';
 import 'package:transito/global/providers/alerts_provider.dart';
 import 'package:transito/global/providers/common_provider.dart';
 import 'package:transito/global/providers/favourites_provider.dart';
 import 'package:transito/global/providers/search_provider.dart';
+import 'package:transito/global/services/analytics_service.dart';
 import 'package:transito/global/services/location_service.dart';
 import 'package:transito/global/services/route_distance_service.dart';
 import 'package:transito/global/services/settings_service.dart';
@@ -48,7 +48,6 @@ void main() async {
       FirebaseFirestore.instance.useFirestoreEmulator('localhost', 8088);
       await FirebaseAuth.instance.useAuthEmulator('localhost', 9099);
       await FirebaseStorage.instance.useStorageEmulator('localhost', 9199);
-      Posthog().debug(true);
       debugPrint("Connected to the firebase emulators");
     } on Exception catch (e) {
       debugPrint('Failed to connect to the emulators: $e');
@@ -162,6 +161,12 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
     bool isTablet = context.read<CommonProvider>().isTablet;
     bool isLoggedIn =
         (user != null && user.emailVerified == true) || (user != null && user.isAnonymous == true);
+    final Widget home = isLoggedIn ? widget.defaultHome : const LoginScreen();
+    AnalyticsService.rootScreenName = switch (home) {
+      NavigatorScreen() => null,
+      LoginScreen() => 'LoginScreen',
+      _ => 'LocationAccessScreen',
+    };
 
     AppColors appColors = context.watch<AppColors>();
 
@@ -196,7 +201,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
           ...GlobalMaterialLocalizations.delegates,
           FormBuilderLocalizations.delegate,
         ],
-        navigatorObservers: kDebugMode ? [] : [PosthogObserver()],
+        navigatorObservers: [?AnalyticsService.observer],
         theme: ThemeData(
           fontFamily: "DMSans",
           textTheme: const TextTheme(
@@ -299,7 +304,7 @@ class _MyAppState extends State<MyApp> with WidgetsBindingObserver {
             filled: true,
           ),
         ),
-        home: isLoggedIn ? widget.defaultHome : const LoginScreen(),
+        home: home,
         builder: (context, child) {
           // Dependencies such as flutter_map still build on package:flutter/material.dart
           // widgets, which need the bridge's legacy Theme and localizations. package:material_ui

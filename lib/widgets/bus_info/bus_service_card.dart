@@ -5,6 +5,7 @@ import 'package:transito/models/api/transito/bus_services.dart';
 import 'package:transito/models/app/app_colors.dart';
 import 'package:transito/models/app/app_typography.dart';
 import 'package:transito/screens/bus_info/bus_service_info_screen.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 class BusServiceCard extends StatelessWidget {
   const BusServiceCard({super.key, required this.busServiceInfo});
@@ -21,6 +22,7 @@ class BusServiceCard extends StatelessWidget {
       child: InkWell(
         onTap: () {
           searchProvider.addRecentSearch(busServiceInfo);
+          AnalyticsService.capture('search_result_opened', {'type': 'bus_service'});
           Navigator.push(
             context,
             MaterialPageRoute(

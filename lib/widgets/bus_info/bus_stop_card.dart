@@ -10,6 +10,7 @@ import 'package:transito/models/app/app_typography.dart';
 import 'package:transito/screens/bus_info/bus_stop_info_screen.dart';
 import 'package:transito/screens/bus_info/bus_timing_screen.dart';
 import 'package:transito/widgets/common/app_symbol.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 class BusStopCard extends StatelessWidget {
   const BusStopCard({
@@ -100,6 +101,9 @@ class BusStopCard extends StatelessWidget {
           onTap: () {
             if (searchMode || routeMode) {
               context.read<SearchProvider>().addRecentSearch(busStopInfo);
+              if (searchMode) {
+                AnalyticsService.capture('search_result_opened', {'type': 'bus_stop'});
+              }
               goToBusStopInfoScreen(
                 context,
                 busStopInfo.code,

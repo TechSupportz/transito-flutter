@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'package:transito/global/providers/search_provider.dart';
 import 'package:transito/models/api/transito/onemap/onemap_search.dart';
 import 'package:transito/models/app/app_typography.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 class SearchResultCard extends StatelessWidget {
   const SearchResultCard({super.key, required this.searchData, this.onTap});
@@ -17,6 +18,7 @@ class SearchResultCard extends StatelessWidget {
     return InkWell(
       onTap: () {
         searchProvider.addRecentSearch(searchData);
+        AnalyticsService.capture('search_result_opened', {'type': 'place'});
         onTap?.call();
       },
       customBorder: RoundedRectangleBorder(

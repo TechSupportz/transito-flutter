@@ -4,13 +4,12 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:google_sign_in/google_sign_in.dart';
-import 'package:posthog_flutter/posthog_flutter.dart';
 import 'package:sign_in_with_apple/sign_in_with_apple.dart';
+import 'package:transito/global/services/analytics_service.dart';
 import 'package:transito/global/services/user_provisioning_service.dart';
 
 class AuthenticationService {
   final FirebaseAuth _auth = FirebaseAuth.instance;
-  Posthog posthog = Posthog();
 
   final GoogleSignIn _googleSignIn = GoogleSignIn.instance;
   bool _isGoogleSignInInitialized = false;
@@ -64,7 +63,7 @@ class AuthenticationService {
             (_) => debugPrint('✔️ Initialised user in Firestore'),
           );
       if (result.additionalUserInfo?.isNewUser ?? false) {
-        posthog.capture(eventName: 'sign_up', properties: {'method': 'Google'});
+        AnalyticsService.capture('sign_up', {'method': 'Google'});
       }
       debugPrint('✔️ Signed in with google');
       debugPrint('✔️ $user');
@@ -109,7 +108,7 @@ class AuthenticationService {
       }
 
       if (result.additionalUserInfo?.isNewUser ?? false) {
-        posthog.capture(eventName: 'sign_up', properties: {'method': 'Apple'});
+        AnalyticsService.capture('sign_up', {'method': 'Apple'});
       }
       debugPrint('✔️ Signed in with apple');
       debugPrint('✔️ $user');
@@ -133,7 +132,7 @@ class AuthenticationService {
             (_) => debugPrint('✔️ Initialised user in Firestore'),
           );
       if (result.additionalUserInfo?.isNewUser ?? false) {
-        posthog.capture(eventName: 'sign_up', properties: {'method': 'Guest'});
+        AnalyticsService.capture('sign_up', {'method': 'Guest'});
       }
       debugPrint("✔️ Signed in anonymously");
     } on FirebaseAuthException catch (e) {
@@ -170,7 +169,7 @@ class AuthenticationService {
       await user.sendEmailVerification();
       await _userProvisioningService.ensureUserProvisioned(userId: user.uid);
 
-      posthog.capture(eventName: 'sign_up', properties: {'method': 'Email'});
+      AnalyticsService.capture('sign_up', {'method': 'Email'});
       // user?.reload();
     } on FirebaseAuthException catch (e) {
       debugPrint("❌ Registration failed with code: ${e.code}");
@@ -183,7 +182,7 @@ class AuthenticationService {
   Future<String?> sendPasswordResetEmail(String email) async {
     try {
       await _auth.sendPasswordResetEmail(email: email);
-      posthog.capture(eventName: 'reset_password');
+      AnalyticsService.capture('reset_password');
     } on FirebaseAuthException catch (e) {
       debugPrint("❌ Reset password failed with code: ${e.code}");
       debugPrint("❌ Reset password failed with message: ${e.message}");
@@ -198,6 +197,7 @@ class AuthenticationService {
     if (_userProviders.contains('google.com')) {
       await _googleSignIn.signOut();
     }
+    AnalyticsService.capture('sign_out');
   }
 
   // Delete account
@@ -213,6 +213,6 @@ class AuthenticationService {
 
     await _auth.currentUser!.delete();
 
-    posthog.capture(eventName: 'delete_account');
+    AnalyticsService.capture('delete_account');
   }
 }

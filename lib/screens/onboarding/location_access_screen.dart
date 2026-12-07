@@ -6,6 +6,7 @@ import 'package:transito/global/services/location_service.dart';
 import 'package:transito/models/app/app_typography.dart';
 import 'package:transito/screens/navigator_screen.dart';
 import 'package:transito/screens/onboarding/quick_start_screen.dart';
+import 'package:transito/global/services/analytics_service.dart';
 
 class LocationAccessScreen extends StatefulWidget {
   const LocationAccessScreen({super.key});
@@ -52,6 +53,7 @@ class _LocationAccessScreenState extends State<LocationAccessScreen> {
       if (permission == LocationPermission.denied) {
         permission = await LocationService().requestPermission();
       }
+      AnalyticsService.capture('location_permission_answered', {'result': permission.name});
       if (permission == LocationPermission.deniedForever) {
         if (!context.mounted) return;
         // if the user has denied location permission forever, show a dialog (which is not dismissible) to the user to open the settings app
