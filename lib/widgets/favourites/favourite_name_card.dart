@@ -23,7 +23,7 @@ class FavouriteNameCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final String displayName = alias ?? busStopName;
-    final Widget dragHandle = Icon(
+    final Widget dragHandle = AppSymbol(
       Symbols.drag_indicator_rounded,
       color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.5),
     );

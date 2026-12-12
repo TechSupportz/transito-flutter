@@ -1,0 +1,21 @@
+#!/bin/sh
+# Enforces the commit conventions: no AI co-author trailer, and an emoji-led subject.
+# Enable once per clone: git config core.hooksPath .githooks
+msg_file="$1"
+
+# Checked first, so Merge/Revert/fixup commits cannot carry an AI trailer either.
+if grep -v '^#' "$msg_file" | grep -qiE '^Co-Authored-By:.*(claude|anthropic|codex|openai|chatgpt|copilot|cursor|gemini)'; then
+	echo "commit-msg: remove the AI Co-Authored-By trailer; authorship is the user's alone." >&2
+	exit 1
+fi
+
+subject=$(grep -v '^#' "$msg_file" | head -n 1)
+case "$subject" in
+	Merge\ *|Revert\ \"*|fixup!\ *|squash!\ *|amend!\ *) exit 0 ;;
+esac
+
+# A real pictographic emoji followed by a space (rejects accented or CJK first letters).
+if ! printf '%s\n' "$subject" | perl -CS -ne 'exit(/^(?:\p{Extended_Pictographic}|\x{FE0F}|\x{200D})+ /u ? 0 : 1)'; then
+	echo "commit-msg: start the subject with an emoji and a space (draft it with the emoji-git-commit skill)." >&2
+	exit 1
+fi
