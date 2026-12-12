@@ -8,7 +8,6 @@ import 'package:provider/provider.dart';
 import 'package:transito/global/providers/common_provider.dart';
 import 'package:transito/global/services/analytics_service.dart';
 import 'package:transito/screens/favourites/favourites_screen.dart';
-import 'package:transito/screens/main/mrt_map_screen.dart';
 import 'package:transito/screens/main/nearby_screen.dart';
 import 'package:transito/global/providers/quick_start_tour_provider.dart';
 import 'package:transito/screens/search/map_search_screen.dart';
@@ -99,7 +98,7 @@ class _NavigatorScreenState extends State<NavigatorScreen> with RouteAware {
         controller: _favouritesScreenController,
         isActive: _pageActivity[1],
       ),
-      2 => MapSearchScreen(controller: _mapSearchScreenController),
+      2 => MapSearchScreen(controller: _mapSearchScreenController, isActive: _pageActivity[2]),
       _ => throw RangeError.index(index, _pages),
     };
   }
@@ -168,11 +167,7 @@ class _NavigatorScreenState extends State<NavigatorScreen> with RouteAware {
           key: Platform.isIOS
               ? null
               : QuickStartTargetScope.keyOf(context, QuickStartTarget.searchTab),
-          icon: GestureDetector(
-            child: AppSymbol(Symbols.map_search_rounded, fill: true),
-            onTap: () => _selectPage(2),
-            onDoubleTap: () => Navigator.of(context).push(buildMrtMapRoute(context)),
-          ),
+          icon: AppSymbol(Symbols.map_search_rounded, fill: true),
           label: "Search",
         ),
       ],

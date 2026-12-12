@@ -362,7 +362,7 @@ class QuickStartTourController extends ChangeNotifier {
       visibleMoment: 9,
       target: QuickStartTarget.mrtMapButton,
       title: 'MRT map',
-      message: 'Tap MRT Map for quick reference. It even works offline!',
+      message: 'Tap MRT map for quick reference. It even works offline!',
       allowsInteraction: true,
       showPrimaryAction: false,
       spotlightRadius: 12,
@@ -372,8 +372,7 @@ class QuickStartTourController extends ChangeNotifier {
       visibleMoment: 9,
       target: QuickStartTarget.mrtMap,
       title: 'MRT map',
-      message:
-          'Drag to pan and pinch to zoom around the map. Adapts to your device\'s dark mode setting.',
+      message: 'Tap a station for train times or to plan a journey. Tap Street map to switch back.',
       highlightBehavior: QuickStartHighlightBehavior.pagePulse,
       coachPlacement: QuickStartCoachPlacement.bottom,
       allowsInteraction: true,
@@ -615,6 +614,8 @@ class QuickStartTourController extends ChangeNotifier {
     switch (target) {
       case QuickStartTarget.favouritesTab:
         _dismissAndSchedulePhase(QuickStartPhase.favouritesOverview);
+      case QuickStartTarget.mrtMapButton:
+        _dismissAndSchedulePhase(QuickStartPhase.mrtMap);
       case QuickStartTarget.searchTab:
         _dismissAndSchedulePhase(QuickStartPhase.searchField);
       case QuickStartTarget.nearbyTab:
@@ -634,8 +635,6 @@ class QuickStartTourController extends ChangeNotifier {
         _dismissAndSchedulePhase(QuickStartPhase.stopDetailsOverview);
       case ('BusServiceInfoScreen', QuickStartPhase.serviceDetailsEntry):
         _showServiceDetailsOverview();
-      case ('MrtMapScreen', QuickStartPhase.mrtEntry):
-        _dismissAndSchedulePhase(QuickStartPhase.mrtMap);
       case ('SettingsScreen', QuickStartPhase.settingsButton):
         _dismissAndSchedulePhase(QuickStartPhase.settingsPreferences);
       default:

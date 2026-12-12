@@ -25,6 +25,7 @@ import 'package:transito/global/services/transito_api_service.dart';
 import 'package:transito/models/app/app_colors.dart';
 import 'package:transito/models/enums/app_theme_mode_enum.dart';
 import 'package:transito/models/user/user_settings.dart';
+import 'package:transito/rail/rail_store.dart';
 import 'package:transito/screens/auth/login_screen.dart';
 import 'package:transito/screens/navigator_screen.dart';
 import 'package:transito/screens/onboarding/location_access_screen.dart';
@@ -55,6 +56,7 @@ void main() async {
   }
 
   RouteDistanceService().start();
+  RailStore.instance.start();
 
   // load all svg assets
   final assetManifest = await AssetManifest.loadFromAssetBundle(rootBundle);

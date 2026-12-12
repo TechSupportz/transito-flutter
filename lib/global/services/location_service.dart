@@ -13,6 +13,11 @@ class LocationService {
   StreamController<Position?>? _positionController;
   StreamSubscription<Position>? _positionSubscription;
   Position? _latestPosition;
+  Position? get recentPosition {
+    final fix = _latestPosition;
+    return fix != null && DateTime.now().difference(fix.timestamp).inMinutes < 10 ? fix : null;
+  }
+
   final ValueNotifier<bool> _automaticRequestsSuppressed = ValueNotifier<bool>(false);
 
   ValueListenable<bool> get automaticRequestsSuppressed => _automaticRequestsSuppressed;
