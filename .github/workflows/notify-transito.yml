@@ -1,0 +1,19 @@
+# Tells the Transito umbrella repo that main moved, so it records the new tip
+# (sync-submodules.yml there). TRANSITO_DISPATCH_TOKEN needs Contents: write on
+# TechSupportz/transito.
+name: Notify Transito
+on:
+  push:
+    branches: [main]
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.TRANSITO_DISPATCH_TOKEN }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          gh api repos/TechSupportz/transito/dispatches \
+            -f event_type=submodule-updated \
+            -f "client_payload[repo]=$REPO"
