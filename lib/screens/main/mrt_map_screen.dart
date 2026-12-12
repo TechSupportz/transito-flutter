@@ -37,9 +37,18 @@ typedef _Panel = ({
 /// The rail schematic shown in place of the street map on Search, with station details, line
 /// stops and journeys in a bottom sheet that follows the bus route screen.
 class MrtMapScreen extends StatefulWidget {
-  const MrtMapScreen({super.key, required this.rail, required this.onStreet, required this.glass});
+  const MrtMapScreen({
+    super.key,
+    required this.rail,
+    required this.onStreet,
+    this.onSelection,
+    required this.glass,
+  });
   final RailNetwork rail;
   final ValueChanged<Station> onStreet;
+
+  /// Called with [MrtMapState.summary] when it changes, for the search bar above the map.
+  final ValueChanged<String?>? onSelection;
 
   /// Whether the iOS Liquid Glass bar provides the location action.
   final bool glass;
@@ -140,7 +149,9 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   /// How far the sheet opens: only to its header while there is nothing more to show.
   double get _top => _bodyOf(_shown) ? _expanded : _compact;
-  double get _topInset => _padding.top + 64;
+
+  /// Clear of the line chips and the map toggle beneath them.
+  double get _topInset => _padding.top + 128;
 
   /// Room for iOS's floating glass tab bar above the bottom inset, which the platform doesn't
   /// report: the bar reaches 48pt above it, plus a little air.
@@ -366,8 +377,10 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   void update(VoidCallback change) {
     _interaction++;
     final before = selected;
+    final summaryBefore = summary;
     final shown = _shown == null ? null : _bodyKeyOf(_shown!);
     setState(change);
+    if (summary != summaryBefore) widget.onSelection?.call(summary);
     if (panel && shown != _bodyKeyOf(_current)) {
       final scroll = _scroll;
       if (scroll != null && scroll.hasClients) scroll.jumpTo(0);
@@ -466,6 +479,14 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       line = track;
     });
     fit(lineStations(track));
+  }
+
+  /// What the map shows, in a few words: a station, a line, or a journey's ends.
+  String? get summary {
+    if (selected != null) return selected!.name;
+    if (line != null) return rail.names[line];
+    if (from != null && to != null) return '${from!.name} → ${to!.name}';
+    return (from ?? to)?.name;
   }
 
   void endpoints(Station? a, Station? b) {

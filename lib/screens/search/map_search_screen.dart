@@ -28,6 +28,7 @@ import 'package:transito/models/app/app_typography.dart';
 import 'package:transito/models/favourites/favourite.dart';
 import 'package:transito/screens/bus_info/bus_stop_info_screen.dart';
 import 'package:transito/screens/main/mrt_map_screen.dart';
+import 'package:transito/widgets/rail/station_search_dialog.dart';
 import 'package:transito/global/providers/quick_start_tour_provider.dart';
 import 'package:transito/widgets/common/app_symbol.dart';
 import 'package:transito/widgets/search/search_dialog.dart';
@@ -76,6 +77,9 @@ class _MapSearchScreenState extends State<MapSearchScreen> with TickerProviderSt
   );
   RailNetwork? _rail;
   bool _mrt = false;
+
+  /// What the MRT map shows, for its search bar: see [MrtMapState.summary].
+  final _railSelection = ValueNotifier<String?>(null);
   bool _loadingRail = false;
   LatLng? _pendingStation;
 
@@ -120,6 +124,113 @@ class _MapSearchScreenState extends State<MapSearchScreen> with TickerProviderSt
   }
 
   bool get _reducedMotion => MediaQuery.disableAnimationsOf(context);
+
+  void _searchPlaces() {
+    showDialog(
+      context: context,
+      useSafeArea: false,
+      builder: (context) => SearchDialog(
+        initialQuery: searchQuery.value,
+        onSearchCleared: () => searchQuery.value = null,
+        onSearchSelected: (value) {
+          searchLocationPin.value = buildLocationMarker(LatLng(value.latitude, value.longitude));
+          searchQuery.value = value.name;
+          _animatedMapController.animateTo(
+            dest: LatLng(value.latitude, value.longitude),
+            zoom: 17.5,
+          );
+        },
+      ),
+    );
+    HapticFeedback.selectionClick();
+  }
+
+  void _searchStations() {
+    final rail = _railKey.currentState;
+    if (rail == null) return;
+    showDialog(
+      context: context,
+      useSafeArea: false,
+      builder: (context) => StationSearchDialog(
+        rail: rail.rail,
+        line: rail.line,
+        lineStations: rail.lineStations,
+        onStation: (station) => _railKey.currentState?.showStation(station),
+        onLine: (line) => _railKey.currentState?.showLine(line),
+      ),
+    );
+    HapticFeedback.selectionClick();
+  }
+
+  /// The floating search bar: [query] when something is picked, with a button to clear it.
+  Widget _searchPill({
+    Key? key,
+    required String? query,
+    required String hint,
+    required VoidCallback onTap,
+    required VoidCallback onClear,
+    Widget? trailing,
+  }) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: GestureDetector(
+        key: key,
+        onTap: onTap,
+        child: Material(
+          borderRadius: BorderRadius.circular(64),
+          elevation: 5,
+          child: Container(
+            decoration: BoxDecoration(
+              color: scheme.surfaceContainerHigh,
+              borderRadius: BorderRadius.circular(64),
+            ),
+            height: 56,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              spacing: 8,
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: Row(
+                    children: [
+                      IconButton(
+                        tooltip: query == null ? null : 'Clear',
+                        icon: AnimatedSwitcher(
+                          duration: const Duration(milliseconds: 200),
+                          child: AppSymbol(
+                            key: ValueKey(query == null),
+                            query == null ? Symbols.search_rounded : Symbols.clear_rounded,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                        ),
+                        color: scheme.onSurfaceVariant,
+                        style: const ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap),
+                        onPressed: query == null ? onTap : onClear,
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Text(
+                          query ?? hint,
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          softWrap: false,
+                          style: AppTypography.body.copyWith(
+                            color: query == null ? scheme.onSurfaceVariant : scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                ?trailing,
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _layer(Widget child, {required bool street}) {
     final reduced = MediaQuery.disableAnimationsOf(context);
@@ -418,6 +529,7 @@ class _MapSearchScreenState extends State<MapSearchScreen> with TickerProviderSt
   @override
   void dispose() {
     _transition.dispose();
+    _railSelection.dispose();
     busStopMarkers.dispose();
     favouriteBusStopMarkers.dispose();
     searchQuery.dispose();
@@ -464,6 +576,7 @@ class _MapSearchScreenState extends State<MapSearchScreen> with TickerProviderSt
                         key: _railKey,
                         rail: _rail!,
                         onStreet: _streetStation,
+                        onSelection: (summary) => _railSelection.value = summary,
                         glass: supportsLiquidGlass,
                       ),
                     ),
@@ -682,155 +795,50 @@ class _MapSearchScreenState extends State<MapSearchScreen> with TickerProviderSt
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
-                          // The street search slides away in MRT mode; station search is deferred.
-                          // Its gap goes with it, leaving the toggle clear of the expanded sheet.
+                          // MRT mode swaps the street search for station search in the same
+                          // pill, so the toggle below stays put.
                           AnimatedSwitcher(
-                            duration: Duration(milliseconds: _reducedMotion ? 0 : 250),
-                            switchInCurve: const Cubic(.23, 1, .32, 1),
+                            duration: Duration(milliseconds: _reducedMotion ? 150 : 200),
+                            switchInCurve: Curves.easeOutCubic,
                             switchOutCurve: Curves.easeInCubic,
-                            transitionBuilder: (child, animation) => FadeTransition(
-                              opacity: animation,
-                              child: SizeTransition(
-                                sizeFactor: animation,
-                                alignment: Alignment.topCenter,
-                                child: child,
-                              ),
-                            ),
+                            transitionBuilder: (child, animation) =>
+                                FadeTransition(opacity: animation, child: child),
                             child: _mrt
-                                ? const SizedBox(
-                                    key: ValueKey('noSearch'),
-                                    width: double.infinity,
-                                    height: 8,
+                                ? ValueListenableBuilder<String?>(
+                                    key: const ValueKey('stations'),
+                                    valueListenable: _railSelection,
+                                    builder: (context, selection, _) => _searchPill(
+                                      query: selection,
+                                      hint: 'Search stations...',
+                                      onTap: _searchStations,
+                                      onClear: () => _railKey.currentState?.clear(),
+                                    ),
                                   )
-                                : Padding(
-                                    key: const ValueKey('search'),
-                                    padding: const EdgeInsets.only(bottom: 16),
-                                    child: GestureDetector(
+                                : ValueListenableBuilder<String?>(
+                                    key: const ValueKey('places'),
+                                    valueListenable: searchQuery,
+                                    builder: (context, query, _) => _searchPill(
                                       key: QuickStartTargetScope.keyOf(
                                         context,
                                         QuickStartTarget.searchField,
                                       ),
-                                      onTap: () {
-                                        showDialog(
-                                          context: context,
-                                          useSafeArea: false,
-                                          builder: (context) => SearchDialog(
-                                            initialQuery: searchQuery.value,
-                                            onSearchCleared: () => searchQuery.value = null,
-                                            onSearchSelected: (value) {
-                                              searchLocationPin.value = buildLocationMarker(
-                                                LatLng(value.latitude, value.longitude),
-                                              );
-                                              searchQuery.value = value.name;
-                                              _animatedMapController.animateTo(
-                                                dest: LatLng(value.latitude, value.longitude),
-                                                zoom: 17.5,
-                                              );
-                                            },
-                                          ),
-                                        );
-                                        HapticFeedback.selectionClick();
+                                      query: query,
+                                      hint: 'Search for places...',
+                                      onTap: _searchPlaces,
+                                      onClear: () {
+                                        searchQuery.value = null;
+                                        searchLocationPin.value = null;
                                       },
-                                      child: Material(
-                                        borderRadius: BorderRadius.circular(64),
-                                        elevation: 5,
-                                        child: Container(
-                                          decoration: BoxDecoration(
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.surfaceContainerHigh,
-                                            borderRadius: BorderRadius.circular(64),
-                                          ),
-                                          height: 56,
-                                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                                          child: Row(
-                                            spacing: 8,
-                                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              ValueListenableBuilder<String?>(
-                                                valueListenable: searchQuery,
-                                                builder: (context, query, child) {
-                                                  return Flexible(
-                                                    child: Row(
-                                                      crossAxisAlignment: CrossAxisAlignment.center,
-                                                      children: [
-                                                        IconButton(
-                                                          icon: AnimatedSwitcher(
-                                                            duration: const Duration(
-                                                              milliseconds: 200,
-                                                            ),
-                                                            child: query == null
-                                                                ? AppSymbol(
-                                                                    key: const ValueKey(
-                                                                      'searchIcon',
-                                                                    ),
-                                                                    Symbols.search_rounded,
-                                                                    color: Theme.of(
-                                                                      context,
-                                                                    ).colorScheme.onSurfaceVariant,
-                                                                  )
-                                                                : AppSymbol(
-                                                                    key: const ValueKey(
-                                                                      'clearSearchIcon',
-                                                                    ),
-                                                                    Symbols.clear_rounded,
-                                                                    color: Theme.of(
-                                                                      context,
-                                                                    ).colorScheme.onSurfaceVariant,
-                                                                  ),
-                                                          ),
-                                                          color: Theme.of(
-                                                            context,
-                                                          ).colorScheme.onSurfaceVariant,
-                                                          style: ButtonStyle(
-                                                            tapTargetSize:
-                                                                MaterialTapTargetSize.shrinkWrap,
-                                                          ),
-                                                          onPressed: () {
-                                                            searchQuery.value = null;
-                                                            searchLocationPin.value = null;
-                                                          },
-                                                        ),
-                                                        const SizedBox(width: 16),
-                                                        Expanded(
-                                                          child: Text(
-                                                            query ?? 'Search for places...',
-                                                            maxLines: 1,
-                                                            overflow: TextOverflow.fade,
-                                                            softWrap: false,
-                                                            style: TextStyle(
-                                                              color: query == null
-                                                                  ? Theme.of(
-                                                                      context,
-                                                                    ).colorScheme.onSurfaceVariant
-                                                                  : Theme.of(
-                                                                      context,
-                                                                    ).colorScheme.onSurface,
-                                                              fontSize: 16,
-                                                            ),
-                                                          ),
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  );
-                                                },
-                                              ),
-                                              ValueListenableBuilder<bool>(
-                                                valueListenable: _isMarkersLoading,
-                                                builder: (context, isLoading, child) {
-                                                  return SizedBox(
-                                                    height: 24,
-                                                    width: 24,
-                                                    child: CircularProgressIndicator(
-                                                      value: isLoading ? null : 0.0,
-                                                      color: Theme.of(context).colorScheme.primary,
-                                                      strokeWidth: 2.0,
-                                                      strokeCap: StrokeCap.round,
-                                                    ),
-                                                  );
-                                                },
-                                              ),
-                                            ],
+                                      trailing: ValueListenableBuilder<bool>(
+                                        valueListenable: _isMarkersLoading,
+                                        builder: (context, isLoading, child) => SizedBox(
+                                          height: 24,
+                                          width: 24,
+                                          child: CircularProgressIndicator(
+                                            value: isLoading ? null : 0.0,
+                                            color: Theme.of(context).colorScheme.primary,
+                                            strokeWidth: 2.0,
+                                            strokeCap: StrokeCap.round,
                                           ),
                                         ),
                                       ),

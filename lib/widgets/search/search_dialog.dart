@@ -16,6 +16,7 @@ import 'package:transito/widgets/common/app_symbol.dart';
 import 'package:transito/widgets/common/error_text.dart';
 import 'package:transito/widgets/search/recent_search_list.dart';
 import 'package:transito/widgets/search/search_result_card.dart';
+import 'package:transito/widgets/search/search_shell.dart';
 
 class SearchDialog extends StatefulWidget {
   const SearchDialog({
@@ -195,225 +196,161 @@ class _SearchDialogState extends State<SearchDialog> {
   Widget build(BuildContext context) {
     final searchProvider = Provider.of<SearchProvider>(context);
 
-    return Dialog.fullscreen(
-      child: Scaffold(
-        appBar: AppBar(
-          shape: RoundedRectangleBorder(),
-          backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh,
-          scrolledUnderElevation: 0,
-          title: TextField(
-            controller: _textFieldController,
-            focusNode: _searchFocusNode,
-            autofocus: true,
-            onChanged: (_) => _onSearchChanged(_textFieldController.text, 1),
-            // Service numbers include letters (NUS shuttles such as D2, suffixes such as 243W),
-            // so services use the full keyboard with capitals and no autocorrect.
-            keyboardType: TextInputType.text,
-            textCapitalization: _searchMode == SearchMode.SERVICES
-                ? TextCapitalization.characters
-                : TextCapitalization.none,
-            autocorrect: _searchMode != SearchMode.SERVICES,
-            decoration: InputDecoration(
-              hintText: 'Search...',
-              isDense: false,
-              filled: false,
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
+    return SearchShell(
+      controller: _textFieldController,
+      focusNode: _searchFocusNode,
+      onChanged: (_) => _onSearchChanged(_textFieldController.text, 1),
+      onClear: clearSearch,
+      // Service numbers include letters (NUS shuttles such as D2, suffixes such as 243W),
+      // so services use the full keyboard with capitals and no autocorrect.
+      textCapitalization: _searchMode == SearchMode.SERVICES
+          ? TextCapitalization.characters
+          : TextCapitalization.none,
+      autocorrect: _searchMode != SearchMode.SERVICES,
+      chips: [
+        ChoiceChip(
+          label: Text("Places"),
+          selected: _searchMode == SearchMode.PLACES,
+          onSelected: (value) {
+            if (_searchMode == SearchMode.SERVICES) _textFieldController.clear();
+
+            setState(() => _searchMode = SearchMode.PLACES);
+            _onSearchChanged(_textFieldController.text, 1);
+
+            if (_textFieldController.text.isEmpty) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                _searchFocusNode.requestFocus();
+              });
+            }
+          },
+          avatar: AnimatedOpacity(
+            opacity: _searchMode == SearchMode.PLACES ? 0.2 : 1.0,
+            duration: const Duration(milliseconds: 300),
+            curve: Easing.standard,
+            child: AppSymbol(
+              Symbols.place_rounded,
+              fill: true,
             ),
-            onTapOutside: (event) => _searchFocusNode.unfocus(),
           ),
-          actions: [
-            AnimatedOpacity(
-              duration: const Duration(milliseconds: 300),
-              curve: Easing.standard,
-              opacity: _textFieldController.text.isNotEmpty ? 1.0 : 0.0,
-              child: IconButton(
-                icon: const AppSymbol(Symbols.clear_rounded),
-                onPressed: () => clearSearch(),
-              ),
-            ),
-          ],
         ),
-        body: Column(
-          children: [
-            Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHigh,
-                borderRadius: BorderRadius.only(
-                  bottomLeft: Radius.circular(12),
-                  bottomRight: Radius.circular(12),
-                ),
-              ),
-              child: ShaderMask(
-                shaderCallback: (Rect bounds) {
-                  return LinearGradient(
-                    begin: Alignment(0.8, 0.0),
-                    end: Alignment(1.0, 0.0),
-                    colors: [Colors.white, Colors.transparent],
-                    stops: [0.0, 1.0],
-                  ).createShader(bounds);
-                },
-                blendMode: BlendMode.dstIn,
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.only(bottom: 8, left: 16, right: 16),
-                  child: Row(
-                    spacing: 8,
-                    mainAxisSize: MainAxisSize.max,
-                    children: [
-                      ChoiceChip(
-                        label: Text("Places"),
-                        selected: _searchMode == SearchMode.PLACES,
-                        onSelected: (value) {
-                          if (_searchMode == SearchMode.SERVICES) _textFieldController.clear();
+        ChoiceChip(
+          label: Text("Bus Stops"),
+          selected: _searchMode == SearchMode.STOPS,
+          onSelected: (value) {
+            if (_searchMode == SearchMode.SERVICES) _textFieldController.clear();
 
-                          setState(() => _searchMode = SearchMode.PLACES);
-                          _onSearchChanged(_textFieldController.text, 1);
+            setState(() => _searchMode = SearchMode.STOPS);
+            _onSearchChanged(_textFieldController.text, 1);
 
-                          if (_textFieldController.text.isEmpty) {
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              _searchFocusNode.requestFocus();
-                            });
-                          }
-                        },
-                        avatar: AnimatedOpacity(
-                          opacity: _searchMode == SearchMode.PLACES ? 0.2 : 1.0,
-                          duration: const Duration(milliseconds: 300),
-                          curve: Easing.standard,
-                          child: AppSymbol(
-                            Symbols.place_rounded,
-                            fill: true,
-                          ),
-                        ),
-                      ),
-                      ChoiceChip(
-                        label: Text("Bus Stops"),
-                        selected: _searchMode == SearchMode.STOPS,
-                        onSelected: (value) {
-                          if (_searchMode == SearchMode.SERVICES) _textFieldController.clear();
-
-                          setState(() => _searchMode = SearchMode.STOPS);
-                          _onSearchChanged(_textFieldController.text, 1);
-
-                          if (_textFieldController.text.isEmpty) {
-                            WidgetsBinding.instance.addPostFrameCallback((_) {
-                              _searchFocusNode.requestFocus();
-                            });
-                          }
-                        },
-                        avatar: AnimatedOpacity(
-                          opacity: _searchMode == SearchMode.STOPS ? 0.2 : 1.0,
-                          duration: const Duration(milliseconds: 300),
-                          curve: Easing.standard,
-                          child: AppSymbol(
-                            Symbols.signpost_rounded,
-                            fill: true,
-                          ),
-                        ),
-                      ),
-                      ChoiceChip(
-                        label: Text("Bus Services"),
-                        selected: _searchMode == SearchMode.SERVICES,
-                        onSelected: (value) {
-                          _textFieldController.clear();
-
-                          setState(() {
-                            _searchMode = SearchMode.SERVICES;
-                          });
-
-                          WidgetsBinding.instance.addPostFrameCallback((_) {
-                            _searchFocusNode.requestFocus();
-                          });
-                        },
-                        avatar: AnimatedOpacity(
-                          opacity: _searchMode == SearchMode.SERVICES ? 0.2 : 1.0,
-                          duration: const Duration(milliseconds: 300),
-                          curve: Easing.standard,
-                          child: AppSymbol(
-                            Symbols.directions_bus_rounded,
-                            fill: true,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
+            if (_textFieldController.text.isEmpty) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                _searchFocusNode.requestFocus();
+              });
+            }
+          },
+          avatar: AnimatedOpacity(
+            opacity: _searchMode == SearchMode.STOPS ? 0.2 : 1.0,
+            duration: const Duration(milliseconds: 300),
+            curve: Easing.standard,
+            child: AppSymbol(
+              Symbols.signpost_rounded,
+              fill: true,
             ),
-            Expanded(
-              child: Builder(
-                builder: (context) {
-                  if (_textFieldController.text.isEmpty) {
-                    return Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 12.0),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.only(left: 4.0, top: 8.0),
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [
-                                  Theme.of(context).colorScheme.surface,
-                                  Theme.of(context).colorScheme.surface.withValues(alpha: 0.0),
-                                ],
-                                stops: [0.85, 1.0],
-                              ),
-                            ),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.baseline,
-                              textBaseline: TextBaseline.alphabetic,
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  "Recent searches",
-                                  style: TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w500,
-                                    color: Theme.of(context).colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
-                                TextButton(
-                                  onPressed: searchProvider.recentSearches.isEmpty
-                                      ? null
-                                      : () => searchProvider.clearAllRecentSearches(),
-                                  child: Text(
-                                    "Clear all",
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          RecentSearchList(
-                            onSearchCardSelected: (value) {
-                              widget.onSearchSelected(value);
-                              Navigator.pop(context);
-                            },
-                          ),
+          ),
+        ),
+        ChoiceChip(
+          label: Text("Bus Services"),
+          selected: _searchMode == SearchMode.SERVICES,
+          onSelected: (value) {
+            _textFieldController.clear();
+
+            setState(() {
+              _searchMode = SearchMode.SERVICES;
+            });
+
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _searchFocusNode.requestFocus();
+            });
+          },
+          avatar: AnimatedOpacity(
+            opacity: _searchMode == SearchMode.SERVICES ? 0.2 : 1.0,
+            duration: const Duration(milliseconds: 300),
+            curve: Easing.standard,
+            child: AppSymbol(
+              Symbols.directions_bus_rounded,
+              fill: true,
+            ),
+          ),
+        ),
+      ],
+      body: Builder(
+        builder: (context) {
+          if (_textFieldController.text.isEmpty) {
+            return Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12.0),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.only(left: 4.0, top: 8.0),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Theme.of(context).colorScheme.surface,
+                          Theme.of(context).colorScheme.surface.withValues(alpha: 0.0),
                         ],
+                        stops: [0.85, 1.0],
                       ),
-                    );
-                  } else if (_searchMode == SearchMode.PLACES) {
-                    return placesSearchResults();
-                  } else if (_searchMode == SearchMode.STOPS) {
-                    return busStopSearchResults();
-                  } else if (_searchMode == SearchMode.SERVICES) {
-                    return busServiceSearchResults();
-                  } else {
-                    return Container();
-                  }
-                },
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          "Recent searches",
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w500,
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: searchProvider.recentSearches.isEmpty
+                              ? null
+                              : () => searchProvider.clearAllRecentSearches(),
+                          child: Text(
+                            "Clear all",
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  RecentSearchList(
+                    onSearchCardSelected: (value) {
+                      widget.onSearchSelected(value);
+                      Navigator.pop(context);
+                    },
+                  ),
+                ],
               ),
-            ),
-          ],
-        ),
+            );
+          } else if (_searchMode == SearchMode.PLACES) {
+            return placesSearchResults();
+          } else if (_searchMode == SearchMode.STOPS) {
+            return busStopSearchResults();
+          } else if (_searchMode == SearchMode.SERVICES) {
+            return busServiceSearchResults();
+          } else {
+            return Container();
+          }
+        },
       ),
     );
   }
