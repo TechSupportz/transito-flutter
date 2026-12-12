@@ -24,6 +24,7 @@ import 'package:transito/widgets/bus_info/bus_route_map.dart';
 import 'package:transito/widgets/bus_info/bus_routes_list.dart';
 import 'package:transito/widgets/bus_info/bus_service_route_header.dart';
 import 'package:transito/widgets/common/error_text.dart';
+import 'package:transito/widgets/common/sheet_handle.dart';
 
 class BusServiceInfoScreen extends StatefulWidget {
   const BusServiceInfoScreen({
@@ -774,13 +775,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 19.5),
           child: Center(
-            child: CustomPaint(
-              size: const Size(30, 9),
-              painter: _SheetHandlePainter(
-                progress: _sheetProgress,
-                color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(alpha: 0.4),
-              ),
-            ),
+            child: SheetHandle(progress: _sheetProgress),
           ),
         ),
       ),
@@ -862,37 +857,4 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
       onStopTap: (index) => _tapStopCard(_routes[index].busStop, index: index),
     );
   }
-}
-
-/// A chevron that points up while the sheet is collapsed and bends through a flat bar to point
-/// down as it expands, hinting which way the sheet moves.
-class _SheetHandlePainter extends CustomPainter {
-  const _SheetHandlePainter({required this.progress, required this.color});
-
-  final double progress;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    const stroke = 4.0;
-    final bend = (size.height - stroke) / 2 * (1 - 2 * progress);
-    final midY = size.height / 2;
-    final path = Path()
-      ..moveTo(stroke / 2, midY + bend)
-      ..lineTo(size.width / 2, midY - bend)
-      ..lineTo(size.width - stroke / 2, midY + bend);
-    canvas.drawPath(
-      path,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeJoin = StrokeJoin.round,
-    );
-  }
-
-  @override
-  bool shouldRepaint(_SheetHandlePainter oldDelegate) =>
-      oldDelegate.progress != progress || oldDelegate.color != color;
 }
