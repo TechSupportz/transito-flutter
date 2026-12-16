@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_skeleton_ui/flutter_skeleton_ui.dart';
 import 'package:latlong2/latlong.dart' hide Path;
@@ -26,6 +28,9 @@ import 'package:transito/widgets/bus_info/bus_service_route_header.dart';
 import 'package:transito/widgets/common/error_text.dart';
 import 'package:transito/widgets/common/sheet_handle.dart';
 
+/// The heights the route sheet rests at: only its header, some of the stops, or all of them.
+enum _SheetStop { compact, half, expanded }
+
 class BusServiceInfoScreen extends StatefulWidget {
   const BusServiceInfoScreen({
     super.key,
@@ -48,7 +53,8 @@ class BusServiceInfoScreen extends StatefulWidget {
   State<BusServiceInfoScreen> createState() => _BusServiceInfoScreenState();
 }
 
-class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
+class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
+    with SingleTickerProviderStateMixin {
   final _drawer = DraggableScrollableController();
   final _map = BusRouteMapController();
   ScrollController? _routeScrollController;
@@ -81,8 +87,40 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
 
   /// Bumped by every reveal, direction change and user drag so stale reveal corrections give up.
   int _revealGeneration = 0;
-  double _collapsedSheetHeight = 0.4;
-  double _expandedSheetHeight = 1;
+
+  /// The height of the fade at the bottom of the header, which stops scroll under.
+  static const _headerFade = 20.0;
+
+  /// Each stop's size as a fraction of the screen. The compact size equals the half size when the
+  /// header is too tall for a separate stop. Replaced only when a size changes, as a new list makes
+  /// [DraggableScrollableSheet] snap again.
+  List<double> _sheetSizes = const [0.4, 0.4, 1];
+  List<double> _snapSizes = const [0.4];
+
+  /// The stop the sheet is animating to, or null once it arrives or the user drags it.
+  _SheetStop? _sheetTarget;
+
+  /// Moves the sheet to a stop when a drag ends, carrying on at the finger's speed.
+  late final AnimationController _settle;
+
+  /// Critically damped, so the sheet slows into its stop without bouncing.
+  static const _settleFrequency = 18.0;
+  static final _settleSpring = SpringDescription.withDampingRatio(
+    mass: 1,
+    stiffness: _settleFrequency * _settleFrequency,
+  );
+
+  /// Pointers on the sheet, and whether they are dragging its list rather than its header.
+  final _pointers = <int, VelocityTracker>{};
+  bool _listDragging = false;
+
+  /// Bumped by every programmatic move and drag, so an animation they replace can't act on arrival.
+  int _sheetGeneration = 0;
+
+  /// Whether the map is framed for the compact sheet rather than the half one. A notifier, as
+  /// rebuilding the sheet while it animates stops Flutter from cancelling that animation.
+  final _mapFramedForCompact = ValueNotifier(false);
+  bool _mapFramingScheduled = false;
   bool _headerPinned = true;
 
   List<BusRouteInfo> get _routes {
@@ -241,19 +279,36 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
     );
   }
 
-  /// How far the sheet is between collapsed (0) and expanded (1).
+  double _sizeOf(_SheetStop stop) => _sheetSizes[stop.index];
+
+  /// How far the sheet is between half (0) and expanded (1).
   double get _sheetProgress {
-    if (!_drawer.isAttached || _expandedSheetHeight <= _collapsedSheetHeight) return 0;
-    return ((_drawer.size - _collapsedSheetHeight) / (_expandedSheetHeight - _collapsedSheetHeight))
-        .clamp(0.0, 1.0);
+    final half = _sizeOf(_SheetStop.half);
+    final expanded = _sizeOf(_SheetStop.expanded);
+    if (!_drawer.isAttached || expanded <= half) return 0;
+    return ((_drawer.size - half) / (expanded - half)).clamp(0.0, 1.0);
   }
 
-  bool get _isExpanded => _drawer.isAttached && _drawer.size >= _expandedSheetHeight - 0.02;
+  bool get _isExpanded => _drawer.isAttached && _drawer.size >= _sizeOf(_SheetStop.expanded) - 0.02;
+
+  /// Hides the stops as the sheet reaches its compact size, so no row shows below the header.
+  double get _stopListOpacity {
+    final compact = _sizeOf(_SheetStop.compact);
+    final half = _sizeOf(_SheetStop.half);
+    if (!_drawer.isAttached || half <= compact) return 1;
+    return ((_drawer.size - compact) / math.min(0.08, half - compact)).clamp(0.0, 1.0);
+  }
 
   @override
   void initState() {
     super.initState();
     _map.addListener(_onCameraRequest);
+    _drawer.addListener(_onSheetMoved);
+    // Created here, as a late initialiser could first run in dispose, when no ticker can be made
+    _settle = AnimationController.unbounded(vsync: this);
+    _settle.addListener(() {
+      if (_drawer.isAttached) _drawer.jumpTo(_settle.value.clamp(0.0, 1.0));
+    });
     _service = widget.busService;
     if (widget.initialNextBus case final nextBus?) {
       _seededNextBus = nextBus;
@@ -528,7 +583,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
 
   /// Selecting a stop always shows it on the map; its row then offers the stop's actions.
   void _tapStopCard(BusStop stop, {int? index}) {
-    if (_isExpanded) _animateSheet(_collapsedSheetHeight);
+    if (_isExpanded) _animateSheet(_SheetStop.half);
     final routeIndex = index ?? _routes.indexWhere((route) => route.busStop.code == stop.code);
     if (routeIndex >= 0) {
       _selectStop(routeIndex, focusMap: true);
@@ -553,30 +608,89 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
     _syncArrivalPolling(_requestGeneration);
   }
 
-  /// Camera targets are framed above the collapsed sheet, so an expanded sheet would cover them.
+  /// Camera targets are framed above the half or compact sheet, so an expanded sheet would cover them.
   void _collapseForOverview() {
-    if (_isExpanded) _animateSheet(_collapsedSheetHeight);
+    if (_isExpanded) _animateSheet(_SheetStop.half);
   }
 
   void _onCameraRequest() {
     if (_map.focus == null) _collapseForOverview();
   }
 
-  void _animateSheet(double size) {
+  void _animateSheet(_SheetStop stop) {
     if (!_drawer.isAttached) return;
+    _settle.stop();
+    _sheetTarget = stop;
+    final generation = ++_sheetGeneration;
     unawaited(
-      _drawer.animateTo(
-        size,
-        duration: const Duration(milliseconds: 350),
-        curve: Curves.easeInOutCubicEmphasized,
-      ),
+      _drawer
+          .animateTo(
+            _sizeOf(stop),
+            duration: const Duration(milliseconds: 350),
+            curve: Curves.easeInOutCubicEmphasized,
+          )
+          .then((_) => _onSheetArrived(stop, generation)),
     );
+  }
+
+  void _onSheetArrived(_SheetStop stop, int generation) {
+    if (!mounted || generation != _sheetGeneration) return;
+    _sheetTarget = null;
+    // The stop's size can change on the way, such as when a new direction's header is taller
+    if (_drawer.isAttached && (_drawer.size - _sizeOf(stop)).abs() > 0.0005) _animateSheet(stop);
+  }
+
+  /// Reframes the map once the sheet reaches the compact or half size, not while it moves between.
+  void _onSheetMoved() {
+    if (_mapFramingScheduled) return;
+    _mapFramingScheduled = true;
+    // The sheet can also report a size while it is being laid out, when nothing may rebuild
+    WidgetsBinding.instance
+      ..addPostFrameCallback((_) {
+        _mapFramingScheduled = false;
+        if (!mounted || !_drawer.isAttached) return;
+        if (_drawer.size >= _sizeOf(_SheetStop.half) - 0.005) {
+          _mapFramedForCompact.value = false;
+        } else if (_drawer.size <= _sizeOf(_SheetStop.compact) + 0.005) {
+          _mapFramedForCompact.value = true;
+        }
+      })
+      ..ensureVisualUpdate();
+  }
+
+  /// Applies new stop sizes, such as after the header's height changes, keeping a resting sheet at
+  /// its stop. A moving sheet corrects itself once it arrives, as Flutter can't cancel an animation
+  /// that started before the sizes changed.
+  void _updateSheetSizes(List<double> sizes) {
+    if (listEquals(sizes, _sheetSizes)) return;
+    _SheetStop? resting;
+    if (_sheetTarget == null && _drawer.isAttached) {
+      // Half comes first, as it is the stop that counts when the compact one shares its size
+      for (final stop in const [_SheetStop.half, _SheetStop.compact, _SheetStop.expanded]) {
+        if ((_drawer.size - _sizeOf(stop)).abs() < 0.005) {
+          resting = stop;
+          break;
+        }
+      }
+    }
+    _sheetSizes = sizes;
+    final half = sizes[_SheetStop.half.index];
+    if (_snapSizes.single != half) _snapSizes = [half];
+    _onSheetMoved();
+    if (resting == null) return;
+    final stop = resting;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_drawer.isAttached || _sheetTarget != null) return;
+      if ((_drawer.size - _sizeOf(stop)).abs() > 0.0005) _drawer.jumpTo(_sizeOf(stop));
+    });
   }
 
   @override
   void dispose() {
     _arrivalTimer?.cancel();
     _arrivalExpiryTimer?.cancel();
+    _settle.dispose();
+    _mapFramedForCompact.dispose();
     _drawer.dispose();
     _map
       ..removeListener(_onCameraRequest)
@@ -597,26 +711,34 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
       body: LayoutBuilder(
         builder: (context, constraints) {
           final height = math.max(1.0, constraints.maxHeight);
-          _expandedSheetHeight = ((height - topInset) / height).clamp(0.5, 1.0);
-          _headerPinned = _headerHeight <= _expandedSheetHeight * height / 2;
-          _collapsedSheetHeight = math
+          final expanded = ((height - topInset) / height).clamp(0.5, 1.0);
+          _headerPinned = _headerHeight <= expanded * height / 2;
+          final half = math
               .max(0.6, (_headerHeight + _rowExtent + padding.bottom + 8) / height)
-              .clamp(0.2, _expandedSheetHeight - 0.05);
+              .clamp(0.2, expanded - 0.05);
+          final headerOnly = (_headerHeight - _headerFade + math.max(padding.bottom, 8)) / height;
+          // An unpinned header scrolls away, so a sheet of its height might not show it
+          final hasCompact = _headerPinned && _headerHeight > 0 && headerOnly < half - 0.05;
+          _updateSheetSizes([hasCompact ? headerOnly : half, half, expanded]);
           return Stack(
             key: QuickStartTargetScope.keyOf(context, QuickStartTarget.serviceInfoPage),
             children: [
               Positioned.fill(
-                child: BusRouteMap(
-                  controller: _map,
-                  routes: _routes,
-                  shape: _shape,
-                  panelHeight: _collapsedSheetHeight * height,
-                  topInset: topInset,
-                  routeColor: _routeColor(context.watch<AppColors>()),
-                  onStopTap: _selectStop,
-                  selectedStopIndex: _selectedStopIndex,
-                  currentStopCode: widget.currentStopCode,
-                  busLocation: nextBus?.location,
+                child: ValueListenableBuilder(
+                  valueListenable: _mapFramedForCompact,
+                  builder: (context, framedForCompact, _) => BusRouteMap(
+                    controller: _map,
+                    routes: _routes,
+                    shape: _shape,
+                    panelHeight:
+                        _sizeOf(framedForCompact ? _SheetStop.compact : _SheetStop.half) * height,
+                    topInset: topInset,
+                    routeColor: _routeColor(context.watch<AppColors>()),
+                    onStopTap: _selectStop,
+                    selectedStopIndex: _selectedStopIndex,
+                    currentStopCode: widget.currentStopCode,
+                    busLocation: nextBus?.location,
+                  ),
                 ),
               ),
               Positioned(
@@ -645,9 +767,10 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
                   child: DraggableScrollableSheet(
                     controller: _drawer,
                     snap: true,
-                    minChildSize: _collapsedSheetHeight,
-                    initialChildSize: _collapsedSheetHeight,
-                    maxChildSize: _expandedSheetHeight,
+                    snapSizes: _snapSizes,
+                    minChildSize: _sizeOf(_SheetStop.compact),
+                    initialChildSize: _sizeOf(_SheetStop.half),
+                    maxChildSize: _sizeOf(_SheetStop.expanded),
                     builder: (context, scrollController) {
                       _routeScrollController = scrollController;
                       // Dragging a pinned header always moves the sheet. Otherwise, once the list
@@ -698,7 +821,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
                               // hides the tail of the row above a revealed stop.
                               IgnorePointer(
                                 child: Container(
-                                  height: 20,
+                                  height: _headerFade,
                                   decoration: BoxDecoration(
                                     gradient: LinearGradient(
                                       begin: Alignment.topCenter,
@@ -725,26 +848,46 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
                           borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
                         ),
                         clipBehavior: Clip.antiAlias,
-                        child: NotificationListener<ScrollStartNotification>(
-                          // A user drag takes over from any pending reveal correction.
-                          onNotification: (notification) {
-                            if (notification.dragDetails != null) _revealGeneration++;
-                            return false;
-                          },
-                          child: CustomScrollView(
-                            controller: scrollController,
-                            slivers: [
-                              // A header taller than half the expanded sheet would leave too little
-                              // room for stops if pinned, e.g. with large text, so it scrolls instead.
-                              if (_headerPinned)
-                                PinnedHeaderSliver(child: header)
-                              else
-                                SliverToBoxAdapter(child: header),
-                              SliverPadding(
-                                padding: EdgeInsets.fromLTRB(8, 0, 8, padding.bottom + 16),
-                                sliver: _buildStopList(nextBus),
-                              ),
-                            ],
+                        child: Listener(
+                          onPointerDown: _onPointerDown,
+                          onPointerMove: _onPointerMove,
+                          onPointerUp: _onPointerEnd,
+                          onPointerCancel: _onPointerEnd,
+                          child: NotificationListener<ScrollStartNotification>(
+                            // A user drag takes over from any pending reveal correction.
+                            onNotification: (notification) {
+                              if (notification.dragDetails != null) {
+                                _revealGeneration++;
+                                _holdSheet();
+                                _listDragging = true;
+                              }
+                              return false;
+                            },
+                            child: CustomScrollView(
+                              controller: scrollController,
+                              slivers: [
+                                // A header taller than half the expanded sheet would leave too little
+                                // room for stops if pinned, e.g. with large text, so it scrolls instead.
+                                if (_headerPinned)
+                                  PinnedHeaderSliver(child: header)
+                                else
+                                  SliverToBoxAdapter(child: header),
+                                SliverPadding(
+                                  padding: EdgeInsets.fromLTRB(8, 0, 8, padding.bottom + 16),
+                                  sliver: ListenableBuilder(
+                                    listenable: _drawer,
+                                    builder: (context, child) {
+                                      final opacity = _stopListOpacity;
+                                      return SliverIgnorePointer(
+                                        ignoring: opacity == 0,
+                                        sliver: SliverOpacity(opacity: opacity, sliver: child),
+                                      );
+                                    },
+                                    child: _buildStopList(nextBus),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
                       );
@@ -765,6 +908,8 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
       button: true,
       label: _isExpanded ? 'Collapse route details' : 'Expand route details',
       onTap: _toggleSheet,
+      onIncrease: () => _animateSheet(_stopAbove(_drawer.size)),
+      onDecrease: () => _animateSheet(_stopBelow(_drawer.size)),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         excludeFromSemantics: true,
@@ -795,6 +940,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
   /// drag of the list itself does.
   void _startSheetDrag(DragStartDetails details) {
     _revealGeneration++;
+    _holdSheet();
     _pendingScrollIndex = null;
     // Otherwise a row measured during the drag would retarget the cancelled reveal
     _lastScrollIndex = null;
@@ -811,21 +957,95 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen> {
     if (!_drawer.isAttached) return;
     _drawer.jumpTo(
       (_drawer.size - _drawer.pixelsToSize(details.primaryDelta ?? 0)).clamp(
-        _collapsedSheetHeight,
-        _expandedSheetHeight,
+        _sizeOf(_SheetStop.compact),
+        _sizeOf(_SheetStop.expanded),
       ),
     );
   }
 
-  void _settleSheet(DragEndDetails details) {
-    final velocity = details.primaryVelocity ?? 0;
-    final expand = velocity.abs() > 500
-        ? velocity < 0
-        : _drawer.size > (_collapsedSheetHeight + _expandedSheetHeight) / 2;
-    _animateSheet(expand ? _expandedSheetHeight : _collapsedSheetHeight);
+  _SheetStop _stopAbove(double size) => _SheetStop.values.firstWhere(
+    (stop) => _sizeOf(stop) > size + 0.005,
+    orElse: () => _SheetStop.expanded,
+  );
+
+  _SheetStop _stopBelow(double size) => _SheetStop.values.lastWhere(
+    (stop) => _sizeOf(stop) < size - 0.005,
+    orElse: () => _SheetStop.compact,
+  );
+
+  /// Stops any release still settling, as the finger now moves the sheet.
+  void _holdSheet() {
+    _settle.stop();
+    _sheetGeneration++;
+    _sheetTarget = null;
   }
 
-  void _toggleSheet() => _animateSheet(_isExpanded ? _collapsedSheetHeight : _expandedSheetHeight);
+  void _settleSheet(DragEndDetails details) => _releaseSheet(details.primaryVelocity ?? 0);
+
+  void _onPointerDown(PointerDownEvent event) {
+    if (_pointers.isEmpty) _listDragging = false;
+    _pointers[event.pointer] = VelocityTracker.withKind(event.kind)
+      ..addPosition(event.timeStamp, event.position);
+  }
+
+  void _onPointerMove(PointerMoveEvent event) =>
+      _pointers[event.pointer]?.addPosition(event.timeStamp, event.position);
+
+  /// Settles a list drag that moved the sheet as a header drag does, in place of Flutter's snap,
+  /// which moves at a constant speed and stops dead.
+  void _onPointerEnd(PointerEvent event) {
+    final tracker = _pointers.remove(event.pointer);
+    if (_pointers.isNotEmpty || !_listDragging) return;
+    _listDragging = false;
+    final velocity = event is PointerUpEvent
+        ? tracker?.getVelocity().pixelsPerSecond.dy ?? 0.0
+        : 0.0;
+    // The list handles this event after the listener does, so take over once it has
+    scheduleMicrotask(() {
+      if (!mounted || !_drawer.isAttached) return;
+      final size = _drawer.size;
+      // At a stop the drag only scrolled the list, which keeps its own momentum
+      if (_SheetStop.values.any((stop) => (_sizeOf(stop) - size).abs() < 0.0005)) return;
+      _releaseSheet(velocity);
+    });
+  }
+
+  /// Settles at the stop nearest to where the sheet would coast at [velocity], in pixels per second
+  /// downwards, but never past the next stop.
+  void _releaseSheet(double velocity) {
+    if (!_drawer.isAttached) return;
+    final size = _drawer.size;
+    final speed = -_drawer.pixelsToSize(velocity);
+    final coasted = size + speed * 0.4;
+    final stop = _SheetStop.values
+        .sublist(_stopBelow(size).index, _stopAbove(size).index + 1)
+        .reduce((a, b) => (_sizeOf(a) - coasted).abs() < (_sizeOf(b) - coasted).abs() ? a : b);
+    final target = _sizeOf(stop);
+    // Any faster than this and the spring would overshoot
+    final limit = _settleFrequency * (target - size).abs();
+    _sheetTarget = stop;
+    final generation = ++_sheetGeneration;
+    unawaited(
+      _settle
+          .animateWith(
+            SpringSimulation(
+              _settleSpring,
+              size,
+              target,
+              speed.clamp(-limit, limit),
+              tolerance: const Tolerance(distance: 0.0005, velocity: 0.005),
+              snapToEnd: true,
+            ),
+          )
+          .then((_) => _onSheetArrived(stop, generation)),
+    );
+  }
+
+  /// Opens the sheet one stop at a time, and returns it to half once expanded.
+  void _toggleSheet() {
+    final belowHalf = _drawer.isAttached && _drawer.size < _sizeOf(_SheetStop.half) - 0.02;
+    _animateSheet(belowHalf || _isExpanded ? _SheetStop.half : _SheetStop.expanded);
+  }
 
   Widget _buildStopList(({LatLng location, IndivArrivalInfo arrival})? nextBus) {
     if (_loading) {
