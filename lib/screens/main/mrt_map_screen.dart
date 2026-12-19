@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show SemanticsBinding;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -20,6 +22,7 @@ import 'package:transito/widgets/common/sheet_handle.dart';
 import 'package:transito/widgets/rail/rail_badge.dart';
 import 'package:transito/widgets/rail/rail_schedule.dart';
 import 'package:transito/widgets/rail/rail_timeline.dart';
+import 'package:transito/widgets/rail/station_search_dialog.dart';
 
 part 'rail_panel.dart';
 
@@ -43,6 +46,7 @@ class MrtMapScreen extends StatefulWidget {
     required this.onStreet,
     this.onSelection,
     required this.glass,
+    this.clock,
   });
   final RailNetwork rail;
   final ValueChanged<Station> onStreet;
@@ -52,6 +56,9 @@ class MrtMapScreen extends StatefulWidget {
 
   /// Whether the iOS Liquid Glass bar provides the location action.
   final bool glass;
+
+  /// Optional SGT clock override for tests; defaults to [RailNetwork.now].
+  final DateTime Function()? clock;
   @override
   State<MrtMapScreen> createState() => MrtMapState();
 }
@@ -73,11 +80,29 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   );
   late final pop = AnimationController(vsync: this, duration: const Duration(milliseconds: 200));
 
-  /// Drives the sheet after a drag is released, carrying the finger's velocity.
+  /// Drives the sheet for both app-driven moves and post-drag springs, so rebuilding the sheet
+  /// never strands an animation and any touch or new target cancels it at once.
   late final AnimationController _fling = AnimationController.unbounded(vsync: this)
     ..addListener(() {
-      if (sheet.isAttached) sheet.jumpTo(_fling.value.clamp(_floor ?? _compact, _top));
+      if (!sheet.isAttached) return;
+      // A release from past an end springs back from there, rather than jumping to the end.
+      final margin = _stretching ? sheet.pixelsToSize(stretch) : 0.0;
+      sheet.jumpTo(_fling.value.clamp((_floor ?? _mini) - margin, _top + margin).clamp(0.0, 1.0));
+    })
+    ..addStatusListener((status) {
+      if (status == AnimationStatus.completed && mounted) _setStretching(false);
     });
+
+  /// Carries the map on after a flick, like the street map.
+  late final AnimationController _inertia = AnimationController.unbounded(vsync: this)
+    ..addListener(_coast)
+    ..addStatusListener((status) {
+      if (!_inertia.isAnimating) _syncSemanticsIfNeeded();
+    });
+  Offset _coastFrom = Offset.zero, _coastDirection = Offset.zero;
+
+  /// Whether the current gesture has pinched, which ends without a fling.
+  bool _pinched = false;
   late final _presence = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 380),
@@ -94,6 +119,16 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   /// Bumped when a gesture moves [view], repainting the map without rebuilding the sheet.
   final _moved = ValueNotifier<int>(0);
+  late final Listenable _repaint = Listenable.merge([
+    camera,
+    reveal,
+    highlight,
+    emphasis,
+    pop,
+    _moved,
+  ]);
+  late final Listenable _sheetMotion = Listenable.merge([_slide, _extent]);
+  static final _nonDigit = RegExp(r'\D');
   bool get reduced => MediaQuery.disableAnimationsOf(context);
 
   Station? selected, from, to, nearest;
@@ -104,9 +139,23 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   Journey? fast, few;
   bool preferFew = false;
   int _interaction = 0;
+  Timer? _clockTimer;
   Journey? get journey => preferFew ? few : fast;
   bool get planning => from != null || to != null;
   bool get panel => selected != null || line != null || planning;
+
+  DateTime _now() => (widget.clock ?? RailNetwork.now)();
+
+  void _syncClockTimer() {
+    if (journey != null) {
+      _clockTimer ??= Timer.periodic(const Duration(minutes: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _clockTimer?.cancel();
+      _clockTimer = null;
+    }
+  }
 
   /// The sheet's content, which outlives [panel] while the sheet slides away.
   _Panel? _shown;
@@ -125,9 +174,44 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   double _header = 220;
   double _compact = .35, _expanded = .85;
 
+  /// The lowest stop for directions, showing only the journey's time and ends so the map has the
+  /// screen. Equal to [_compact] for every other sheet.
+  double _mini = .35;
+
+  /// The height of the header's title row, which the [_mini] stop shows.
+  double _title = 0;
+
+  /// Whether the sheet rests at, or is heading for, [_mini].
+  bool _wantMini = false;
+
+  /// Whether [_snap] is moving the sheet, so the sheet's own snapping isn't read as a stop.
+  bool _driving = false;
+  int _drive = 0;
+  List<double> _snapSizes = const [];
+  bool get _hasMini => _mini < _compact - .001;
+  bool get _atMini => _hasMini && _wantMini;
+
   /// The sheet's size when the header last grew past it, so the sheet can grow to fit instead
   /// of jumping.
   double? _floor;
+
+  /// Where the handle drag would put the sheet without resistance, so the sheet can trail it
+  /// past its ends.
+  double _dragSize = 0;
+
+  /// How far past its ends the handle can pull the sheet, and how much of the finger's travel
+  /// beyond them it follows.
+  static const stretch = 24.0;
+  static const _elastic = .2;
+
+  /// Whether the sheet's limits allow [stretch], only while the handle drags or returns it, so
+  /// the content never stretches the sheet when it should scroll.
+  bool _stretching = false;
+
+  void _setStretching(bool value) {
+    if (_stretching != value) setState(() => _stretching = value);
+  }
+
   double _swapTurns = 0;
   late RailView view;
   late RailView _start, _end;
@@ -169,6 +253,13 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       zoom: 4.5,
     );
     camera.addListener(() => view = _flight(_start, curve.transform(camera.value)));
+    camera.addStatusListener((status) {
+      if ((status == AnimationStatus.completed || status == AnimationStatus.dismissed) &&
+          mounted &&
+          SemanticsBinding.instance.semanticsEnabled) {
+        setState(() {});
+      }
+    });
     sheet.addListener(() {
       // The sheet also notifies while it is rebuilt with new bounds, which is too late for
       // widgets built before it, so they follow on the next frame.
@@ -183,7 +274,15 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
         }
       }
       // Once the sheet has grown to fit a taller header, the header's height is the minimum.
-      if (_floor != null && sheet.isAttached && sheet.size >= _compact - .001) {
+      // A drag of the body, which the sheet snaps itself, can leave it at the lowest stop.
+      if (sheet.isAttached && !_driving && !_fling.isAnimating) {
+        if (sheet.size <= _mini + .005) {
+          _wantMini = _hasMini;
+        } else if (sheet.size > _mini + .02) {
+          _wantMini = false;
+        }
+      }
+      if (_floor != null && sheet.isAttached && sheet.size >= _mini - .001) {
         _floor = null;
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) setState(() {});
@@ -193,14 +292,19 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   }
 
   Station closest(double lat, double lon) {
-    double distance(Station s) =>
-        math.pow(s.location.latitude - lat, 2).toDouble() + math.pow(s.location.longitude - lon, 2);
+    double distance(Station s) {
+      final dLat = s.location.latitude - lat;
+      final dLon = s.location.longitude - lon;
+      return dLat * dLat + dLon * dLon;
+    }
+
     return rail.stations.values.reduce((a, b) => distance(a) < distance(b) ? a : b);
   }
 
   @override
   void dispose() {
-    for (final c in [camera, reveal, highlight, emphasis, pop, _presence, _fling]) {
+    _clockTimer?.cancel();
+    for (final c in [camera, reveal, highlight, emphasis, pop, _presence, _fling, _inertia]) {
       c.dispose();
     }
     _slide.dispose();
@@ -228,6 +332,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   }
 
   void move(Offset center, double zoom) {
+    _inertia.stop();
     final target = (center: center, zoom: zoom.clamp(_minZoom, 16.0));
     if (reduced) {
       camera.stop();
@@ -272,6 +377,15 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
     move(station.point + (viewport.center(Offset.zero) - clear.center) / zoom, zoom);
   }
 
+  /// Pulls back around [station] far enough to read most names, so the other end of a journey
+  /// is easy to find and tap.
+  void overview(Station station) {
+    _framing = () => overview(station);
+    final clear = _clear;
+    final zoom = math.max(_minZoom, math.min(view.zoom, 2.9));
+    move(station.point + (viewport.center(Offset.zero) - clear.center) / zoom, zoom);
+  }
+
   void fit(Iterable<Station> stops) {
     _framing = () => fit(stops);
     Rect rect = Rect.fromPoints(stops.first.point, stops.first.point);
@@ -289,44 +403,83 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   // Sheet
 
-  /// Moves the sheet to [size]. A [tap] snaps briskly; [follow] keeps pace with the header's
+  /// Moves the sheet to [size] with the drawer curve; [follow] keeps pace with the header's
   /// resize (220ms ease-out, as in the panel), so the sheet's edge tracks its content.
-  void _snap(double size, {bool tap = false, bool follow = false}) {
+  void _snap(double size, {bool follow = false}) {
     if (!sheet.isAttached) return;
     _fling.stop();
-    if (reduced) {
-      sheet.jumpTo(size);
-      return;
+    _wantMini = _hasMini && (size - _mini).abs() < .001;
+    // An unpinned header scrolls with the body, so the title row is only in view from the top.
+    final scroll = _scroll;
+    if (_wantMini && scroll != null && scroll.hasClients && scroll.offset > 0) {
+      scroll.jumpTo(0);
     }
+    final drive = ++_drive;
+    _driving = true;
+    void arrived() {
+      if (drive != _drive) return;
+      _driving = false;
+      if (mounted) _setStretching(false);
+    }
+
+    final target = size.clamp(_floor ?? _mini, _top).clamp(0.0, 1.0);
+    if (reduced) {
+      sheet.jumpTo(target);
+      return arrived();
+    }
+    _fling.value = sheet.size;
     unawaited(
-      sheet.animateTo(
-        size,
-        duration: follow ? RailMotion.swap : Duration(milliseconds: tap ? 320 : 350),
-        curve: follow
-            ? Curves.easeOutCubic
-            : tap
-            ? RailMotion.drawer
-            : Curves.easeInOutCubicEmphasized,
-      ),
+      _fling
+          .animateTo(
+            target,
+            duration: follow ? RailMotion.swap : RailMotion.sheetMove,
+            curve: follow ? Curves.easeOutCubic : RailMotion.drawer,
+          )
+          .whenComplete(arrived),
     );
   }
 
   void toggleSheet() {
-    if (_bodyOf(_shown)) _snap(expanded ? _compact : _expanded, tap: true);
+    if (_bodyOf(_shown)) _snap(expanded || _atMini ? _compact : _expanded);
+  }
+
+  /// Lowers the sheet to its title row while the map is panned or zoomed, as the bus route
+  /// sheet can rest, so the map has the screen.
+  void _yieldToMap() {
+    if (_hasMini && !_atMini && sheet.isAttached) _snap(_mini);
+  }
+
+  void _onTitle(double height) {
+    if (!mounted || (height - _title).abs() < .5) return;
+    final wasMini = _atMini;
+    setState(() {
+      _title = height;
+      _layoutSheet();
+    });
+    if (wasMini) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _atMini) _snap(_mini, follow: true);
+      });
+    }
   }
 
   void _onHeader(double height) {
     if (!mounted || (height - _header).abs() < .5) return;
-    final wasCompact = !expanded;
+    final wasMini = _atMini;
+    final wasCompact = !expanded && !wasMini;
     setState(() {
       _header = height;
       _layoutSheet();
       // Grow from the current size rather than jumping to the new minimum.
-      if (sheet.isAttached && sheet.size < _compact) _floor = sheet.size;
+      if (sheet.isAttached && sheet.size < _mini) _floor = sheet.size;
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (wasCompact) _snap(_compact, follow: true);
+      if (wasMini && _hasMini) {
+        _snap(_mini, follow: true);
+      } else if (wasCompact || wasMini) {
+        _snap(_compact, follow: true);
+      }
       _reframing = true;
       _framing?.call();
       _reframing = false;
@@ -340,11 +493,31 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
     final peek = math.max(_bodyOf(_shown) ? 44.0 : 8.0, _bar);
     _expanded = ((height - _topInset) / height).clamp(.4, 1.0);
     _compact = ((_header + peek + _padding.bottom) / height).clamp(.15, _expanded - .05);
+    // The handle, the title row, and a little air above the bottom inset, which on iOS already
+    // includes the glass tab bar, as the navigator extends its body behind it.
+    final mini = (48 + _title + 12 + _padding.bottom) / height;
+    // Only directions are tall enough to need it; a station or line sheet is already short.
+    final directions = _shown?.fast != null && _shown?.station == null && _shown?.line == null;
+    _mini = directions && _title > 0 && mini < _compact - .05 ? mini : _compact;
+    final snaps = _hasMini ? [_compact] : const <double>[];
+    if (!listEquals(snaps, _snapSizes)) _snapSizes = snaps;
   }
 
   void _startDrag(DragStartDetails _) {
     if (!sheet.isAttached) return;
+    final size = sheet.size;
+    final low = _floor ?? _mini;
+    // Invert the elastic scale when catching a stretched sheet so the first move doesn't jump.
+    _dragSize = size > _top
+        ? _top + (size - _top) / _elastic
+        : size < low
+        ? low - (low - size) / _elastic
+        : size;
+    _caught = false;
+    _setStretching(true);
     _fling.stop();
+    _drive++;
+    _driving = false;
     final scroll = _scroll;
     if (scroll != null && scroll.hasClients && scroll.position.isScrollingNotifier.value) {
       scroll.jumpTo(scroll.offset);
@@ -353,22 +526,121 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   void _drag(DragUpdateDetails d) {
     if (!sheet.isAttached) return;
-    sheet.jumpTo(
-      (sheet.size - sheet.pixelsToSize(d.primaryDelta ?? 0)).clamp(_floor ?? _compact, _top),
+    _dragSize -= sheet.pixelsToSize(d.primaryDelta ?? 0);
+    final low = _floor ?? _mini;
+    final margin = sheet.pixelsToSize(stretch);
+    // Past an end the sheet follows a fifth of the finger, so it resists rather than stopping.
+    final size = _dragSize > _top
+        ? _top + math.min((_dragSize - _top) * _elastic, margin)
+        : _dragSize < low
+        ? low - math.min((low - _dragSize) * _elastic, margin)
+        : _dragSize;
+    sheet.jumpTo(size.clamp(0.0, 1.0));
+  }
+
+  void _settle(DragEndDetails d) => _release(d.primaryVelocity ?? 0);
+
+  /// Settles the sheet at a stop after a drag, carrying on at [velocity], in pixels per second
+  /// downwards.
+  void _release(double velocity) {
+    if (!sheet.isAttached) return;
+    final size = sheet.size;
+    final stops = {_mini, _compact, _top}.toList()..sort();
+    // Any release on the move goes on to the next stop its way; one held still settles at the
+    // nearest.
+    final target = velocity.abs() > 50
+        ? velocity < 0
+              ? stops.firstWhere((s) => s > size + .01, orElse: () => stops.last)
+              : stops.lastWhere((s) => s < size - .01, orElse: () => stops.first)
+        : stops.reduce((a, b) => (a - size).abs() <= (b - size).abs() ? a : b);
+    _floor = null;
+    if (reduced) {
+      _snap(target);
+      return _setStretching(false);
+    }
+    _wantMini = _hasMini && target == _mini;
+    _drive++;
+    _driving = false;
+    // A spring from the finger's speed, so the sheet doesn't stall at release. Any faster than
+    // the limit and the spring would overshoot the stop; past an end, don't carry outward speed
+    // into the stretch cap.
+    final speed = sheet.pixelsToSize(-velocity);
+    final limit = RailMotion.sheetFrequency * (target - size).abs();
+    final minSpeed = size < _mini ? 0.0 : -limit;
+    final maxSpeed = size > _top ? 0.0 : limit;
+    _fling.value = size;
+    _fling.animateWith(
+      SpringSimulation(
+        RailMotion.sheet,
+        size,
+        target,
+        speed.clamp(minSpeed, maxSpeed),
+        tolerance: const Tolerance(distance: .0005, velocity: .005),
+        snapToEnd: true,
+      ),
     );
   }
 
-  void _settle(DragEndDetails d) {
-    final velocity = d.primaryVelocity ?? 0;
-    final expand = velocity.abs() > 500 ? velocity < 0 : sheet.size > (_compact + _expanded) / 2;
-    _floor = null;
-    final target = expand ? _top : _compact;
-    if (reduced || !sheet.isAttached) return _snap(target);
-    // A spring from the finger's speed, so the sheet doesn't stall at release.
-    _fling.value = sheet.size;
-    _fling.animateWith(
-      SpringSimulation(RailMotion.sheet, sheet.size, target, sheet.pixelsToSize(-velocity)),
-    );
+  /// Pointers on the sheet, whether they are dragging its content, and whether a touch caught a
+  /// move mid-flight.
+  final _pointers = <int, VelocityTracker>{};
+  bool _contentDragging = false;
+  bool _caught = false;
+
+  void _onSheetPointerDown(PointerDownEvent event) {
+    final first = _pointers.isEmpty;
+    if (first) {
+      _contentDragging = false;
+      _caught = _fling.isAnimating;
+    }
+    // A finger on the sheet catches any move under way so it stops under the finger at once.
+    if (_fling.isAnimating) {
+      _fling.stop();
+      if (sheet.isAttached) _wantMini = _hasMini && sheet.size <= _mini + .005;
+    }
+    _drive++;
+    _driving = false;
+    // A first touch within the stops means no stretch is active or returning.
+    if (first && sheet.isAttached && sheet.size >= _mini - .001 && sheet.size <= _top + .001) {
+      _setStretching(false);
+    }
+    _pointers[event.pointer] = VelocityTracker.withKind(event.kind)
+      ..addPosition(event.timeStamp, event.position);
+  }
+
+  void _onSheetPointerMove(PointerMoveEvent event) =>
+      _pointers[event.pointer]?.addPosition(event.timeStamp, event.position);
+
+  /// Settles a drag of the content as a handle drag does, in place of Flutter's snap, which
+  /// moves at a constant speed and stops dead.
+  void _onSheetPointerEnd(PointerEvent event) {
+    final tracker = _pointers.remove(event.pointer);
+    if (_pointers.isNotEmpty) return;
+    final settle = _contentDragging || _caught;
+    final velocity = _contentDragging && event is PointerUpEvent
+        ? tracker?.getVelocity().pixelsPerSecond.dy ?? 0.0
+        : 0.0;
+    _contentDragging = false;
+    _caught = false;
+    if (!settle) return;
+    // The content handles this event after the listener does, so take over once it has.
+    scheduleMicrotask(() {
+      if (!mounted ||
+          !panel ||
+          !sheet.isAttached ||
+          _pointers.isNotEmpty ||
+          _fling.isAnimating ||
+          _driving) {
+        return;
+      }
+      final size = sheet.size;
+      // At a stop the drag only scrolled the content, which keeps its own momentum.
+      if ({_mini, _compact, _top}.any((s) => (s - size).abs() < .0005)) {
+        _setStretching(false);
+        return;
+      }
+      _release(velocity);
+    });
   }
 
   ScrollController? _scroll;
@@ -377,6 +649,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   void update(VoidCallback change) {
     _interaction++;
     final before = selected;
+    final wasMini = _atMini;
     final summaryBefore = summary;
     final shown = _shown == null ? null : _bodyKeyOf(_shown!);
     setState(change);
@@ -386,6 +659,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       if (scroll != null && scroll.hasClients) scroll.jumpTo(0);
     }
     if (journey == null) reveal.stop();
+    _syncClockTimer();
     final target = journey != null || line != null ? 1.0 : 0.0;
     // Dimming is a colour change, so it fades even under reduced motion.
     emphasis.animateTo(target, curve: curve);
@@ -398,7 +672,14 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       }
     }
     if (panel) {
+      final fresh = _shown == null;
       _shown = _current;
+      // A freshly mounted sheet starts at compact without notifying, so clear stale state.
+      if (fresh) {
+        _wantMini = false;
+        _stretching = false;
+        _extent.value = 0;
+      }
       if (_presence.status == AnimationStatus.reverse ||
           _presence.status == AnimationStatus.dismissed) {
         if (reduced) {
@@ -407,14 +688,24 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
           _presence.forward();
         }
       }
-      if (expanded) _snap(_compact);
+      if (expanded || wasMini) _snap(_compact);
     } else if (_presence.value > 0) {
       if (reduced) {
         _presence.value = 0;
         _shown = null;
+        _wantMini = false;
+        _stretching = false;
+        _extent.value = 0;
       } else {
         _presence.reverse().whenCompleteOrCancel(() {
-          if (mounted && !panel) setState(() => _shown = null);
+          if (mounted && !panel) {
+            setState(() {
+              _shown = null;
+              _wantMini = false;
+              _stretching = false;
+            });
+            _extent.value = 0;
+          }
         });
       }
     }
@@ -499,7 +790,17 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       if (a != null && b != null) {
         fast = rail.plan(a, b);
         few = rail.plan(a, b, fewest: true);
-        preferFew = few!.legs.length < fast!.legs.length && few!.seconds <= fast!.seconds + 180;
+        final now = _now();
+        final fastTiming = rail.lastTrain(fast!, at: now);
+        final fewTiming = rail.lastTrain(few!, at: now);
+        if (few!.legs.length < fast!.legs.length &&
+            fastTiming != null &&
+            fewTiming != null &&
+            fastTiming.isCatchable != fewTiming.isCatchable) {
+          preferFew = fewTiming.isCatchable;
+        } else {
+          preferFew = few!.legs.length < fast!.legs.length && few!.seconds <= fast!.seconds + 180;
+        }
       } else {
         fast = few = null;
         preferFew = false;
@@ -513,8 +814,25 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
         reveal.forward(from: 0);
       }
     } else if (a != null || b != null) {
-      focus((a ?? b)!);
+      overview((a ?? b)!);
     }
+  }
+
+  /// Searches for a station by name or code to fill one end of the journey.
+  void searchEndpoint({required bool origin}) {
+    HapticFeedback.selectionClick();
+    showDialog<void>(
+      context: context,
+      useSafeArea: false,
+      builder: (context) => StationSearchDialog(
+        rail: rail,
+        lineStations: lineStations,
+        hint: origin ? 'Search starting station...' : 'Search destination...',
+        // Picking the other end's station swaps the two.
+        onStation: (s) =>
+            origin ? endpoints(s, s == to ? from : to) : endpoints(s == from ? to : from, s),
+      ),
+    );
   }
 
   void swap() {
@@ -532,6 +850,12 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
   }
 
   void tap(Offset p) {
+    // A tap on a coasting map catches it, like a scroll view, without choosing anything.
+    if (_inertia.isAnimating) {
+      _inertia.stop();
+      return;
+    }
+    final stopped = camera.isAnimating;
     camera.stop();
     final station = diagram.stationAt(p, view, viewport);
     if (station != null) {
@@ -539,12 +863,17 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       return;
     }
     if (planning) {
-      if (selected != null) closeStation();
+      if (selected != null) {
+        closeStation();
+      } else if (stopped) {
+        _syncSemanticsIfNeeded();
+      }
       return;
     }
     final track = diagram.lineAt(p, view, viewport);
     if (track == null) {
       clear();
+      if (stopped) _syncSemanticsIfNeeded();
     } else {
       HapticFeedback.selectionClick();
       showLine(track);
@@ -564,7 +893,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
       for (final e in rail.segments.where((e) => e.line == track)) ...[e.a, e.b],
     }.toList();
     // Numbered lines read in code order, e.g. CC1 to CC34; loops keep riding order.
-    int? number(Station s) => int.tryParse(codeOn(s, track).replaceAll(RegExp(r'\D'), ''));
+    int? number(Station s) => int.tryParse(codeOn(s, track).replaceAll(_nonDigit, ''));
     if (stations.every((s) => number(s) != null)) {
       stations.sort((a, b) => number(a)!.compareTo(number(b)!));
     }
@@ -573,9 +902,43 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   void _gesture(Offset p, double zoom) {
     final scale = zoom.clamp(_minZoom, 16.0);
-    final center = _anchor - (p - viewport.center(Offset.zero)) / scale;
-    view = (center: Offset(center.dx.clamp(30, 380), center.dy.clamp(75, 315)), zoom: scale);
+    _place(_anchor - (p - viewport.center(Offset.zero)) / scale, scale);
+  }
+
+  /// Shows [center] at [zoom], kept over the network.
+  void _place(Offset center, double zoom) {
+    view = (center: Offset(center.dx.clamp(30, 380), center.dy.clamp(75, 315)), zoom: zoom);
     _moved.value++;
+  }
+
+  void _coast() => _place(_coastFrom - _coastDirection * _inertia.value, view.zoom);
+
+  /// Lets a flicked pan carry on, as the street map does: a fast enough flick glides one screen
+  /// width (its shorter side) further and settles, however hard it was thrown.
+  void _flingMap(Velocity velocity) {
+    final v = velocity.pixelsPerSecond;
+    final speed = v.distance;
+    if (_pinched || reduced || speed < 800) return _syncSemanticsIfNeeded();
+    _coastFrom = view.center;
+    _coastDirection = v / speed * viewport.shortestSide / view.zoom;
+    _inertia
+      ..value = 0
+      ..animateWith(SpringSimulation(_glide, 0, 1, speed / 1000));
+  }
+
+  /// flutter_map's default fling spring, so both maps glide alike.
+  static final _glide = SpringDescription.withDampingRatio(mass: 1, stiffness: 1000, ratio: 5);
+
+  DiagramFrame _currentDiagramFrame() => (
+    view: view,
+    reveal: curve.transform(reveal.value),
+    emphasis: emphasis.value,
+    pop: Curves.easeOutCubic.transform(pop.value),
+    highlight: highlight.value,
+  );
+
+  void _syncSemanticsIfNeeded() {
+    if (mounted && SemanticsBinding.instance.semanticsEnabled) setState(() {});
   }
 
   @override
@@ -597,7 +960,9 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
                 onPointerSignal: (event) {
                   if (event is PointerScrollEvent) {
                     camera.stop();
+                    _inertia.stop();
                     _framing = null;
+                    _yieldToMap();
                     _anchor =
                         view.center +
                         (event.localPosition - viewport.center(Offset.zero)) / view.zoom;
@@ -605,6 +970,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
                       event.localPosition,
                       view.zoom * math.exp(-event.scrollDelta.dy / 500),
                     );
+                    _syncSemanticsIfNeeded();
                   }
                 },
                 child: GestureDetector(
@@ -612,6 +978,9 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
                   onTapUp: (d) => tap(d.localPosition),
                   onScaleStart: (d) {
                     camera.stop();
+                    _inertia.stop();
+                    _pinched = d.pointerCount > 1;
+                    _yieldToMap();
                     _framing = null;
                     _interaction++;
                     _initialZoom = view.zoom;
@@ -619,39 +988,35 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
                         view.center +
                         (d.localFocalPoint - viewport.center(Offset.zero)) / _initialZoom;
                   },
-                  onScaleUpdate: (d) => _gesture(d.localFocalPoint, _initialZoom * d.scale),
+                  onScaleUpdate: (d) {
+                    if (d.pointerCount > 1) _pinched = true;
+                    _gesture(d.localFocalPoint, _initialZoom * d.scale);
+                  },
+                  onScaleEnd: (d) => _flingMap(d.velocity),
                   child: ClipRect(
                     child: RepaintBoundary(
-                      child: AnimatedBuilder(
-                        animation: Listenable.merge([
-                          camera,
-                          reveal,
-                          highlight,
-                          emphasis,
-                          pop,
-                          _moved,
-                        ]),
-                        builder: (context, _) => CustomPaint(
-                          painter: DiagramPainter(
-                            diagram: diagram,
-                            view: view,
-                            scheme: scheme,
-                            onStation: choose,
-                            originColor: colors.prettyGreen,
-                            destinationColor: colors.sortaRed,
-                            selected: selected,
-                            from: from,
-                            to: to,
-                            line: line,
-                            journey: journey,
-                            reveal: curve.transform(reveal.value),
-                            emphasis: emphasis.value,
-                            pop: Curves.easeOutCubic.transform(pop.value),
-                            settling: _settling,
-                            nearest: nearest,
-                            highlight: highlight.value,
-                            fade: _padding.top > 0 ? _padding.top + 20 : 0,
-                          ),
+                      child: CustomPaint(
+                        painter: DiagramPainter(
+                          diagram: diagram,
+                          view: view,
+                          scheme: scheme,
+                          onStation: choose,
+                          originColor: colors.prettyGreen,
+                          destinationColor: colors.sortaRed,
+                          selected: selected,
+                          from: from,
+                          to: to,
+                          line: line,
+                          journey: journey,
+                          reveal: curve.transform(reveal.value),
+                          emphasis: emphasis.value,
+                          pop: Curves.easeOutCubic.transform(pop.value),
+                          settling: _settling,
+                          nearest: nearest,
+                          highlight: highlight.value,
+                          fade: _padding.top > 0 ? _padding.top + 20 : 0,
+                          frame: _currentDiagramFrame,
+                          repaint: _repaint,
                         ),
                       ),
                     ),
@@ -669,7 +1034,7 @@ class MrtMapState extends State<MrtMapScreen> with TickerProviderStateMixin {
 
   /// The Material location action, riding above the compact sheet.
   Widget _locateButton() => AnimatedBuilder(
-    animation: Listenable.merge([_slide, _extent]),
+    animation: _sheetMotion,
     builder: (context, child) {
       final sheetTop = _shown == null
           ? 0.0

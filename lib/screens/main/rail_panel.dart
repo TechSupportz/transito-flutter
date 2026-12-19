@@ -22,6 +22,7 @@ extension _RailSheet on MrtMapState {
     final p = _shown!;
     final height = viewport.height;
     final pinnedHeader = _header <= _expanded * height / 2;
+    final stretch = _stretching ? MrtMapState.stretch / height : 0.0;
     final key = _keyOf(p);
     // Under reduced motion, swaps still fade; only movement and resizing go.
     final duration = reduced ? RailMotion.fade : RailMotion.swap;
@@ -128,7 +129,7 @@ extension _RailSheet on MrtMapState {
     );
 
     return AnimatedBuilder(
-      animation: Listenable.merge([_slide, _extent]),
+      animation: _sheetMotion,
       builder: (context, child) => Transform.translate(
         // Slides from wherever the sheet is, so an expanded sheet leaves the screen too.
         offset: Offset(
@@ -145,8 +146,11 @@ extension _RailSheet on MrtMapState {
             controller: sheet,
             snap: true,
             initialChildSize: _compact,
-            minChildSize: math.min(_floor ?? _compact, _compact),
-            maxChildSize: _top,
+            // Room for the handle to stretch the sheet past its ends; releases always settle
+            // back within them.
+            minChildSize: math.max(0, math.min(_floor ?? _mini, _mini) - stretch),
+            snapSizes: _snapSizes,
+            maxChildSize: math.min(1, _top + stretch),
             builder: (context, controller) {
               _scroll = controller;
               return Material(
@@ -157,7 +161,23 @@ extension _RailSheet on MrtMapState {
                   borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
                 ),
                 clipBehavior: Clip.antiAlias,
-                child: _scrollView(p, controller, header, pinnedHeader, duration),
+                child: Listener(
+                  onPointerDown: _onSheetPointerDown,
+                  onPointerMove: _onSheetPointerMove,
+                  onPointerUp: _onSheetPointerEnd,
+                  onPointerCancel: _onSheetPointerEnd,
+                  child: NotificationListener<ScrollStartNotification>(
+                    // A drag of the content, rather than the handle, which the release takes over.
+                    onNotification: (notification) {
+                      if (notification.dragDetails != null) {
+                        _fling.stop();
+                        _contentDragging = true;
+                      }
+                      return false;
+                    },
+                    child: _scrollView(p, controller, header, pinnedHeader, duration),
+                  ),
+                ),
               );
             },
           ),
@@ -190,12 +210,40 @@ extension _RailSheet on MrtMapState {
           ),
           child: KeyedSubtree(
             key: ValueKey(_bodyKeyOf(p)),
-            child: _bodyContent(p),
+            child: _detail(_bodyContent(p)),
           ),
         ),
       ),
       SliverPadding(padding: EdgeInsets.only(bottom: _padding.bottom + _bar + 24)),
     ],
+  );
+
+  /// Measures a header's title row, which the lowest stop keeps in view.
+  Widget _titleRow(String key, Widget child) {
+    return MeasureSize(
+      onChange: (size) {
+        if (_shown != null && _keyOf(_shown!) == key) _onTitle(size.height);
+      },
+      child: child,
+    );
+  }
+
+  /// What sits below the title row, fading out as the sheet lowers to it.
+  Widget _detail(Widget child) => ValueListenableBuilder<double>(
+    valueListenable: _extent,
+    child: child,
+    builder: (context, size, child) {
+      final opacity = !_hasMini || size <= 0
+          ? 1.0
+          : ((size - _mini) / math.min(.08, _compact - _mini)).clamp(0.0, 1.0);
+      return IgnorePointer(
+        ignoring: opacity == 0,
+        child: ExcludeSemantics(
+          excluding: opacity == 0,
+          child: Opacity(opacity: opacity, child: child),
+        ),
+      );
+    },
   );
 
   /// Fades an optional control in and out below the one before it; the header's resize animates
@@ -242,7 +290,7 @@ extension _RailSheet on MrtMapState {
     listenable: sheet,
     builder: (context, _) {
       final progress = sheet.isAttached
-          ? ((sheet.size - _compact) / math.max(.01, _expanded - _compact))
+          ? ((sheet.size - _compact) / math.max(.01, _expanded - _compact)).clamp(0.0, 1.0)
           : 0.0;
       return Semantics(
         button: true,
@@ -291,9 +339,10 @@ extension _RailSheet on MrtMapState {
     }
     final trip = _journeyOf(p);
     if (trip == null) return const SizedBox(width: double.infinity);
+    final timing = rail.lastTrain(trip, at: _now());
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: RailJourneyTimeline(journey: trip, rail: rail, onStation: _inspect),
+      child: RailJourneyTimeline(journey: trip, rail: rail, timing: timing, onStation: _inspect),
     );
   }
 
@@ -458,6 +507,7 @@ extension _RailSheet on MrtMapState {
     final scheme = Theme.of(context).colorScheme;
     final colors = context.watch<AppColors>();
     final trip = _journeyOf(p);
+    final timing = trip == null ? null : rail.lastTrain(trip, at: _now());
     // Under reduced motion, swaps still fade; only movement and resizing go.
     final duration = reduced ? RailMotion.fade : RailMotion.swap;
     final alternatives =
@@ -475,167 +525,195 @@ extension _RailSheet on MrtMapState {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          AnimatedSwitcher(
-            duration: duration,
-            switchInCurve: RailMotion.fadeIn,
-            switchOutCurve: RailMotion.fadeOut,
-            child: trip == null
-                ? Row(
-                    key: const ValueKey('pending'),
-                    children: [
-                      Expanded(
-                        child: Text(
-                          'Plan a journey',
-                          style: AppTypography.screenHeading.copyWith(fontSize: 28, height: 1.15),
-                        ),
-                      ),
-                      TextButton(onPressed: clear, child: const Text('Cancel')),
-                    ],
-                  )
-                : Row(
-                    key: const ValueKey('journey'),
-                    spacing: 8,
-                    children: [
-                      Expanded(
-                        child: Semantics(
-                          label:
-                              '${minutes(trip)}, ${trip.count} ${trip.count == 1 ? 'stop' : 'stops'}, '
-                              '${transfers(trip).toLowerCase()}',
-                          excludeSemantics: true,
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text.rich(
-                                TextSpan(
+          // The lowest stop keeps the journey's ends in view along with its time.
+          _titleRow(
+            _keyOf(p),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AnimatedSwitcher(
+                  duration: duration,
+                  switchInCurve: RailMotion.fadeIn,
+                  switchOutCurve: RailMotion.fadeOut,
+                  child: trip == null
+                      ? Row(
+                          key: const ValueKey('pending'),
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Plan a journey',
+                                style: AppTypography.screenHeading.copyWith(
+                                  fontSize: 28,
+                                  height: 1.15,
+                                ),
+                              ),
+                            ),
+                            TextButton(onPressed: clear, child: const Text('Cancel')),
+                          ],
+                        )
+                      : Row(
+                          key: const ValueKey('journey'),
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: Semantics(
+                                label:
+                                    '${minutes(trip)}, ${trip.count} ${trip.count == 1 ? 'stop' : 'stops'}, '
+                                    '${transfers(trip).toLowerCase()}',
+                                excludeSemantics: true,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
-                                    TextSpan(text: '${(trip.seconds / 60).round()}'),
-                                    TextSpan(
-                                      text: ' min',
-                                      style: AppTypography.sectionSubtitle.copyWith(
+                                    Text.rich(
+                                      TextSpan(
+                                        children: [
+                                          TextSpan(text: '${(trip.seconds / 60).round()}'),
+                                          TextSpan(
+                                            text: ' min',
+                                            style: AppTypography.sectionSubtitle.copyWith(
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      style: AppTypography.screenHeading.copyWith(height: 1.1),
+                                    ),
+                                    Text(
+                                      '${trip.count} ${trip.count == 1 ? 'stop' : 'stops'} · '
+                                      '${transfers(trip)}',
+                                      style: AppTypography.body.copyWith(
                                         color: scheme.onSurfaceVariant,
                                       ),
                                     ),
                                   ],
                                 ),
-                                style: AppTypography.screenHeading.copyWith(height: 1.1),
                               ),
-                              Text(
-                                '${trip.count} ${trip.count == 1 ? 'stop' : 'stops'} · '
-                                '${transfers(trip)}',
-                                style: AppTypography.body.copyWith(
-                                  color: scheme.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
+                            ),
+                            _closeButton(tooltip: 'Clear journey', onPressed: clear),
+                          ],
                         ),
-                      ),
-                      _closeButton(tooltip: 'Clear journey', onPressed: clear),
-                    ],
-                  ),
-          ),
-          const SizedBox(height: 12),
-          Material(
-            color: scheme.surfaceContainer,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-            clipBehavior: Clip.antiAlias,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(4, 4, 8, 4),
-              child: Row(
-                spacing: 8,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                ),
+                const SizedBox(height: 12),
+                Material(
+                  color: scheme.surfaceContainer,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  clipBehavior: Clip.antiAlias,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 4, 8, 4),
+                    child: Row(
+                      spacing: 8,
                       children: [
-                        _EndpointRow(
-                          station: p.from,
-                          rail: rail,
-                          label: 'From',
-                          placeholder: 'Starting station',
-                          icon: Symbols.trip_origin_rounded,
-                          color: colors.prettyGreen,
-                          enter: const Offset(0, .6),
-                          waiting: p.from == null,
-                          onTap: p.from == null ? null : () => showStation(p.from!),
-                          suggestion: p.from == null && nearest != null && nearest != p.to
-                              ? nearest
-                              : null,
-                          onSuggestion: () => endpoints(nearest, p.to),
-                        ),
-                        SizedBox(
-                          height: 9,
-                          child: Row(
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
+                              _EndpointRow(
+                                station: p.from,
+                                rail: rail,
+                                label: 'From',
+                                placeholder: 'Starting station',
+                                icon: Symbols.trip_origin_rounded,
+                                color: colors.prettyGreen,
+                                enter: const Offset(0, .6),
+                                waiting: p.from == null,
+                                onTap: () => searchEndpoint(origin: true),
+                                suggestion: p.from == null && nearest != null && nearest != p.to
+                                    ? nearest
+                                    : null,
+                                onSuggestion: () => endpoints(nearest, p.to),
+                              ),
                               SizedBox(
-                                width: 44,
-                                child: OverflowBox(
-                                  maxHeight: 20,
-                                  child: AppSymbol(
-                                    Symbols.south_rounded,
-                                    size: 18,
-                                    color: scheme.onSurfaceVariant,
-                                  ),
+                                height: 9,
+                                child: Row(
+                                  children: [
+                                    SizedBox(
+                                      width: 44,
+                                      child: OverflowBox(
+                                        maxHeight: 20,
+                                        child: AppSymbol(
+                                          Symbols.south_rounded,
+                                          size: 18,
+                                          color: scheme.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Divider(
+                                        height: 9,
+                                        thickness: 1,
+                                        indent: 4,
+                                        endIndent: 8,
+                                        color: scheme.outlineVariant.withValues(alpha: .5),
+                                      ),
+                                    ),
+                                  ],
                                 ),
                               ),
-                              Expanded(
-                                child: Divider(
-                                  height: 9,
-                                  thickness: 1,
-                                  indent: 4,
-                                  endIndent: 8,
-                                  color: scheme.outlineVariant.withValues(alpha: .5),
-                                ),
+                              _EndpointRow(
+                                station: p.to,
+                                rail: rail,
+                                label: 'To',
+                                placeholder: 'Destination',
+                                icon: Symbols.distance_rounded,
+                                color: colors.sortaRed,
+                                enter: const Offset(0, -.6),
+                                waiting: p.from != null && p.to == null,
+                                onTap: () => searchEndpoint(origin: false),
                               ),
                             ],
                           ),
                         ),
-                        _EndpointRow(
-                          station: p.to,
-                          rail: rail,
-                          label: 'To',
-                          placeholder: 'Destination',
-                          icon: Symbols.distance_rounded,
-                          color: colors.sortaRed,
-                          enter: const Offset(0, -.6),
-                          waiting: p.from != null && p.to == null,
-                          onTap: p.to == null ? null : () => showStation(p.to!),
+                        IconButton.filled(
+                          tooltip: 'Swap stations',
+                          onPressed: swap,
+                          icon: AnimatedRotation(
+                            turns: _swapTurns,
+                            duration: reduced ? Duration.zero : const Duration(milliseconds: 250),
+                            curve: Curves.easeInOutCubicEmphasized,
+                            child: const AppSymbol(Symbols.swap_vert_rounded, size: 28),
+                          ),
                         ),
                       ],
                     ),
                   ),
-                  IconButton.filled(
-                    tooltip: 'Swap stations',
-                    onPressed: swap,
-                    icon: AnimatedRotation(
-                      turns: _swapTurns,
-                      duration: reduced ? Duration.zero : const Duration(milliseconds: 250),
-                      curve: Curves.easeInOutCubicEmphasized,
-                      child: const AppSymbol(Symbols.swap_vert_rounded, size: 28),
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
-          _appear(
-            alternatives
-                ? _RouteToggle(
-                    key: const ValueKey('alternatives'),
-                    // Each option names what it gives: speed, or its transfer count.
-                    options: [
-                      ('Fastest', minutes(p.fast!)),
-                      (transfers(p.few!), minutes(p.few!)),
-                    ],
-                    selected: p.preferFew ? 1 : 0,
-                    onSelected: (i) {
-                      if ((i == 1) == p.preferFew) return;
-                      update(() => preferFew = i == 1);
-                      reveal.value = 1;
-                      fit(journey!.stations);
-                    },
-                  )
-                : null,
+          _detail(
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _appear(
+                  alternatives
+                      ? _RouteToggle(
+                          key: const ValueKey('alternatives'),
+                          // Each option names what it gives: speed, or its transfer count.
+                          options: [
+                            ('Fastest', minutes(p.fast!)),
+                            (transfers(p.few!), minutes(p.few!)),
+                          ],
+                          selected: p.preferFew ? 1 : 0,
+                          onSelected: (i) {
+                            if ((i == 1) == p.preferFew) return;
+                            update(() => preferFew = i == 1);
+                            reveal.value = 1;
+                            fit(journey!.stations);
+                          },
+                        )
+                      : null,
+                ),
+                _appear(
+                  trip != null && timing != null && timing.hasWarning
+                      ? _LastTrainBanner(
+                          key: const ValueKey('last-train'),
+                          journey: trip,
+                          timing: timing,
+                        )
+                      : null,
+                ),
+              ],
+            ),
           ),
         ],
       ),
@@ -729,7 +807,7 @@ class _EndpointRow extends StatelessWidget {
                                 ),
                                 if (waiting)
                                   Text(
-                                    'Tap a station on the map',
+                                    'Tap a station on the map, or search',
                                     style: AppTypography.caption.copyWith(color: scheme.primary),
                                   ),
                                 if (suggestion case final nearest?)
@@ -936,6 +1014,167 @@ class _RouteToggle extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Warning card shown in the journey header when the last train is approaching, missed, or
+/// overnight service has not yet started.
+class _LastTrainBanner extends StatelessWidget {
+  const _LastTrainBanner({super.key, required this.journey, required this.timing});
+
+  final Journey journey;
+  final JourneyLastTrain timing;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final colors = context.watch<AppColors>();
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    String fmt(DateTime dt) => TimeOfDay.fromDateTime(dt).format(context);
+
+    final origin = journey.legs.first.stops.first;
+    final b = timing.bottleneck;
+    final bottleneckStation = journey.legs[b].stops.first;
+
+    final (
+      Color background,
+      Color iconColor,
+      Color titleColor,
+      Color bodyColor,
+      IconData icon,
+      String title,
+      String body,
+    ) = switch (timing.status) {
+      LastTrainStatus.soon => () {
+        final secs = timing.remaining.inSeconds;
+        final mins = (secs / 60).ceil();
+        final bg = Color.alphaBlend(
+          colors.notReallyYellow.withValues(alpha: dark ? .16 : .22),
+          scheme.surfaceContainerLow,
+        );
+        final accent = dark
+            ? colors.notReallyYellow
+            : Color.lerp(colors.notReallyYellow, scheme.onSurface, .42)!;
+        final heading = b == 0
+            ? (secs <= 30 ? 'Last train leaving now' : 'Last train in $mins min')
+            : (secs <= 30
+                  ? 'Leave now for last transfer'
+                  : 'Leave within $mins min for last transfer');
+        final detail = b == 0
+            ? 'Leaves ${origin.name} at ${fmt(timing.lastDeparture)}'
+            : 'Last train at ${bottleneckStation.name} leaves at ${fmt(timing.legLasts[b])}';
+        return (
+          bg,
+          accent,
+          scheme.onSurface,
+          scheme.onSurfaceVariant,
+          Symbols.schedule_rounded,
+          heading,
+          detail,
+        );
+      }(),
+      LastTrainStatus.missedTransfer => () {
+        final legLast = timing.legLasts[b];
+        final detail = timing.at.isAfter(legLast)
+            ? 'Last train at ${bottleneckStation.name} left at ${fmt(legLast)}'
+            : "Last train at ${bottleneckStation.name} leaves at ${fmt(legLast)} · "
+                  "you'd arrive around ${fmt(timing.arrivalAt(b))}";
+        return (
+          scheme.errorContainer,
+          scheme.onErrorContainer,
+          scheme.onErrorContainer,
+          scheme.onErrorContainer,
+          Symbols.warning_rounded,
+          "Won't make the last transfer",
+          detail,
+        );
+      }(),
+      LastTrainStatus.ended => () {
+        final last0 = timing.legLasts.first;
+        final next = timing.nextFirst;
+        final String detail;
+        if (next != null) {
+          final sameDay =
+              next.year == timing.at.year &&
+              next.month == timing.at.month &&
+              next.day == timing.at.day;
+          detail =
+              'Left ${origin.name} at ${fmt(last0)} · '
+              'first train ${sameDay ? 'at' : 'tomorrow at'} ${fmt(next)}';
+        } else {
+          detail = 'Left ${origin.name} at ${fmt(last0)}';
+        }
+        return (
+          scheme.errorContainer,
+          scheme.onErrorContainer,
+          scheme.onErrorContainer,
+          scheme.onErrorContainer,
+          Symbols.warning_rounded,
+          'Last train has passed',
+          detail,
+        );
+      }(),
+      LastTrainStatus.beforeFirst => () {
+        final first0 = timing.nextFirst ?? timing.legFirsts.first;
+        return (
+          scheme.surfaceContainerHigh,
+          scheme.onSurfaceVariant,
+          scheme.onSurface,
+          scheme.onSurfaceVariant,
+          Symbols.schedule_rounded,
+          "Trains haven't started yet",
+          'First train from ${origin.name} at ${fmt(first0)}',
+        );
+      }(),
+      LastTrainStatus.running => (
+        scheme.surfaceContainer,
+        scheme.onSurfaceVariant,
+        scheme.onSurface,
+        scheme.onSurfaceVariant,
+        Symbols.schedule_rounded,
+        '',
+        '',
+      ),
+    };
+
+    return Semantics(
+      container: true,
+      child: DecoratedBox(
+        decoration: BoxDecoration(color: background, borderRadius: BorderRadius.circular(16)),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            spacing: 12,
+            children: [
+              AppSymbol(icon, fill: true, color: iconColor),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 2,
+                  children: [
+                    Text(
+                      title,
+                      style: AppTypography.body.copyWith(
+                        fontWeight: FontWeight.w600,
+                        color: titleColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    Text(
+                      body,
+                      style: AppTypography.caption.copyWith(
+                        color: bodyColor,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

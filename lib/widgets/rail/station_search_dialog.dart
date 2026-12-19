@@ -8,21 +8,27 @@ import 'package:transito/widgets/common/error_text.dart';
 import 'package:transito/widgets/rail/rail_badge.dart';
 import 'package:transito/widgets/search/search_shell.dart';
 
+final _spaces = RegExp(r'\s+');
+final _wordSplit = RegExp(r'[\s-]+');
+final _partialCode = RegExp(r'^[a-z]+\d+$');
+final _nonDigit = RegExp(r'\D');
+final _lineSuffix = RegExp(r' (Line|LRT)$');
+
 /// Stations matching [query] by name or code, best first: a code typed in full (NS22, "ns 22"),
 /// then names that start with the query, then names with a word that does, then any match.
 List<Station> searchStations(RailNetwork rail, String query) {
   final q = query.trim().toLowerCase();
   if (q.isEmpty) return const [];
-  final code = q.replaceAll(RegExp(r'\s+'), '');
+  final code = q.replaceAll(_spaces, '');
+  final isPartialCode = _partialCode.hasMatch(code);
   int? rank(Station s) {
     final name = s.name.toLowerCase();
     if (s.codes.any((c) => c.toLowerCase() == code)) return 0;
     if (name.startsWith(q)) return 1;
-    if (name.split(RegExp(r'[\s-]+')).any((w) => w.startsWith(q))) return 2;
+    if (name.split(_wordSplit).any((w) => w.startsWith(q))) return 2;
     if (name.contains(q)) return 3;
     // A line prefix with part of a number, e.g. "ns2" for NS2 and NS20 to NS28.
-    if (RegExp(r'^[a-z]+\d+$').hasMatch(code) &&
-        s.codes.any((c) => c.toLowerCase().startsWith(code))) {
+    if (isPartialCode && s.codes.any((c) => c.toLowerCase().startsWith(code))) {
       return 4;
     }
     return null;
@@ -30,7 +36,7 @@ List<Station> searchStations(RailNetwork rail, String query) {
 
   // Partial codes list in line order (NS20, NS21, ...); everything else alphabetically.
   int number(Station s) => int.parse(
-    s.codes.firstWhere((c) => c.toLowerCase().startsWith(code)).replaceAll(RegExp(r'\D'), ''),
+    s.codes.firstWhere((c) => c.toLowerCase().startsWith(code)).replaceAll(_nonDigit, ''),
   );
   final ranked =
       [
@@ -67,8 +73,9 @@ class StationSearchDialog extends StatefulWidget {
     required this.rail,
     required this.lineStations,
     required this.onStation,
-    required this.onLine,
+    this.onLine,
     this.line,
+    this.hint = 'Search stations...',
   });
 
   final RailNetwork rail;
@@ -76,7 +83,10 @@ class StationSearchDialog extends StatefulWidget {
   /// A line's stations in riding order.
   final List<Station> Function(String line) lineStations;
   final ValueChanged<Station> onStation;
-  final ValueChanged<String> onLine;
+
+  /// Shows a line on the map; without it, line chips only narrow the results.
+  final ValueChanged<String>? onLine;
+  final String hint;
 
   /// The line to start filtered to, e.g. the one highlighted on the map.
   final String? line;
@@ -89,6 +99,9 @@ class _StationSearchDialogState extends State<StationSearchDialog> {
   final _query = TextEditingController();
   final _focus = FocusNode();
   late String? _line = widget.line;
+  late final List<Station> _allStations = widget.rail.stations.values.toList()
+    ..sort((a, b) => a.name.compareTo(b.name));
+  late final List<String> _lines = railLines(widget.rail);
 
   @override
   void dispose() {
@@ -101,7 +114,7 @@ class _StationSearchDialogState extends State<StationSearchDialog> {
     final line = _line;
     if (_query.text.trim().isEmpty) {
       if (line != null) return widget.lineStations(line);
-      return widget.rail.stations.values.toList()..sort((a, b) => a.name.compareTo(b.name));
+      return _allStations;
     }
     final found = searchStations(widget.rail, _query.text);
     if (line == null) return found;
@@ -119,7 +132,7 @@ class _StationSearchDialogState extends State<StationSearchDialog> {
     return SearchShell(
       controller: _query,
       focusNode: _focus,
-      hint: 'Search stations...',
+      hint: widget.hint,
       autocorrect: false,
       onChanged: (_) => setState(() {}),
       onSubmitted: (_) {
@@ -131,9 +144,9 @@ class _StationSearchDialogState extends State<StationSearchDialog> {
         _focus.requestFocus();
       },
       chips: [
-        for (final code in railLines(rail))
+        for (final code in _lines)
           ChoiceChip(
-            label: Text(rail.names[code]!.replaceFirst(RegExp(r' (Line|LRT)$'), '')),
+            label: Text(rail.names[code]!.replaceFirst(_lineSuffix, '')),
             selected: code == line,
             onSelected: (selected) => setState(() => _line = selected ? code : null),
             avatar: AnimatedOpacity(
@@ -208,15 +221,16 @@ class _StationSearchDialogState extends State<StationSearchDialog> {
               ],
             ),
           ),
-          FilledButton.tonalIcon(
-            onPressed: () {
-              HapticFeedback.selectionClick();
-              Navigator.pop(context);
-              widget.onLine(line);
-            },
-            icon: const AppSymbol(Symbols.map_rounded, fill: true),
-            label: const Text('Show on map'),
-          ),
+          if (widget.onLine case final onLine?)
+            FilledButton.tonalIcon(
+              onPressed: () {
+                HapticFeedback.selectionClick();
+                Navigator.pop(context);
+                onLine(line);
+              },
+              icon: const AppSymbol(Symbols.map_rounded, fill: true),
+              label: const Text('Show on map'),
+            ),
         ],
       ),
     );

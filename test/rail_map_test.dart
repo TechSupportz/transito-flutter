@@ -124,4 +124,78 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+  testWidgets('journey directions show last-train warnings across service states', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(390, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    var currentTime = DateTime.utc(2026, 12, 14, 14, 0);
+    final key = GlobalKey<MrtMapState>();
+    await tester.pumpWidget(
+      ChangeNotifierProvider(
+        create: (_) => AppColors(),
+        child: MaterialApp(
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(disableAnimations: true),
+              child: MrtMapScreen(
+                key: key,
+                rail: rail,
+                glass: false,
+                clock: () => currentTime,
+                onStreet: (_) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final state = key.currentState!;
+
+    // Daytime: no warning shown.
+    state.endpoints(rail.stations['Pasir Ris'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Last train'), findsNothing);
+    expect(find.textContaining("Won't make"), findsNothing);
+    expect(find.textContaining("haven't started"), findsNothing);
+
+    // Approaching origin last train (23:23:13 from Pasir Ris -> Tanah Merah -> Changi Airport).
+    currentTime = DateTime.utc(2026, 12, 14, 23, 10);
+    state.endpoints(rail.stations['Pasir Ris'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.text('Last train in 14 min'), findsOneWidget);
+    expect(find.textContaining('Leaves Pasir Ris at'), findsOneWidget);
+
+    // Approaching transfer last train (Bedok -> Tanah Merah -> Changi Airport, cutoff 23:50:37).
+    currentTime = DateTime.utc(2026, 12, 14, 23, 40);
+    state.endpoints(rail.stations['Bedok'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.text('Leave within 11 min for last transfer'), findsOneWidget);
+    expect(find.textContaining('Last train at Tanah Merah leaves at'), findsOneWidget);
+
+    // Missed connecting last train at Tanah Merah while Tuas Link is still running.
+    currentTime = DateTime.utc(2026, 12, 14, 23, 0);
+    state.endpoints(rail.stations['Tuas Link'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.text("Won't make the last transfer"), findsOneWidget);
+    expect(find.textContaining('Last train at Tanah Merah'), findsOneWidget);
+    state.toggleSheet();
+    await tester.pumpAndSettle();
+    expect(find.textContaining("won't make this transfer"), findsOneWidget);
+
+    // Origin last train has already passed.
+    currentTime = DateTime.utc(2026, 12, 14, 23, 30);
+    state.endpoints(rail.stations['Pasir Ris'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.text('Last train has passed'), findsOneWidget);
+    expect(find.textContaining('first train tomorrow at'), findsOneWidget);
+
+    // Early morning before first trains start.
+    currentTime = DateTime.utc(2026, 12, 15, 4, 30);
+    state.endpoints(rail.stations['Pasir Ris'], rail.stations['Changi Airport']);
+    await tester.pumpAndSettle();
+    expect(find.text("Trains haven't started yet"), findsOneWidget);
+    expect(find.textContaining('First train from Pasir Ris at'), findsOneWidget);
+
+    expect(tester.takeException(), isNull);
+  });
 }
