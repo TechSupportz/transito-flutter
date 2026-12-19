@@ -23,11 +23,78 @@ class RailJourneyTimeline extends StatelessWidget {
     required this.journey,
     required this.rail,
     required this.onStation,
+    this.timing,
   });
 
   final Journey journey;
   final RailNetwork rail;
   final ValueChanged<Station> onStation;
+  final JourneyLastTrain? timing;
+
+  Widget? _legWarningNote(BuildContext context, int i) {
+    final t = timing;
+    if (t == null || !t.hasWarning) return null;
+    final scheme = Theme.of(context).colorScheme;
+    final colors = context.watch<AppColors>();
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final warningTint = dark
+        ? colors.notReallyYellow
+        : Color.lerp(colors.notReallyYellow, scheme.onSurface, .42)!;
+    String fmt(DateTime dt) => TimeOfDay.fromDateTime(dt).format(context);
+    final legLast = t.legLasts[i];
+    final rem = t.remainingFor(i);
+
+    return switch (t.status) {
+      LastTrainStatus.running => null,
+      LastTrainStatus.beforeFirst =>
+        i == 0
+            ? _Note(icon: Symbols.schedule_rounded, text: 'First train at ${fmt(t.legFirsts[0])}')
+            : null,
+      LastTrainStatus.ended =>
+        i == 0 || t.at.isAfter(legLast)
+            ? _Note(
+                icon: Symbols.warning_rounded,
+                text: 'Last train left at ${fmt(legLast)}',
+                color: scheme.error,
+                bold: true,
+              )
+            : rem.isNegative
+            ? _Note(
+                icon: Symbols.warning_rounded,
+                text: 'Last train at ${fmt(legLast)}',
+                color: scheme.error,
+                bold: true,
+              )
+            : null,
+      LastTrainStatus.missedTransfer =>
+        i > 0 && rem.isNegative
+            ? _Note(
+                icon: Symbols.warning_rounded,
+                text: t.at.isAfter(legLast)
+                    ? 'Last train left at ${fmt(legLast)}'
+                    : "Last train at ${fmt(legLast)} · won't make this transfer",
+                color: scheme.error,
+                bold: true,
+              )
+            : i == 0 && rem <= RailNetwork.lastTrainWarningWindow
+            ? _Note(
+                icon: Symbols.schedule_rounded,
+                text: 'Last train at ${fmt(legLast)}',
+                color: warningTint,
+                bold: true,
+              )
+            : null,
+      LastTrainStatus.soon =>
+        rem <= RailNetwork.lastTrainWarningWindow
+            ? _Note(
+                icon: Symbols.schedule_rounded,
+                text: 'Last train at ${fmt(legLast)}',
+                color: warningTint,
+                bold: true,
+              )
+            : null,
+    };
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -73,6 +140,7 @@ class RailJourneyTimeline extends StatelessWidget {
                   _Note(text: rideOn(lineName(rail, leg.line), leg.head))
                 else
                   _Note(text: boarding(leg.head)),
+                ?_legWarningNote(context, i),
               ],
             ),
           ),

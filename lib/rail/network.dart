@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:collection/collection.dart';
@@ -75,7 +76,97 @@ class Journey {
   ];
 }
 
+enum LastTrainStatus {
+  /// Comfortable margin before the last train.
+  running,
+
+  /// Within [RailNetwork.lastTrainWarningWindow] of the last departure that completes the journey.
+  soon,
+
+  /// The first leg is still running, but a connecting last train will be missed.
+  missedTransfer,
+
+  /// The journey's last train has already departed for the service day.
+  ended,
+
+  /// Overnight shutdown is closer to today's first train than yesterday's last train.
+  beforeFirst,
+}
+
+/// Last-train timing assessment for a [Journey] at a given SGT instant.
+class JourneyLastTrain {
+  const JourneyLastTrain({
+    required this.status,
+    required this.at,
+    required this.bottleneck,
+    required this.legFirsts,
+    required this.legLasts,
+    required this.cutoffs,
+    required this.elapsed,
+    this.nextFirst,
+  });
+
+  final LastTrainStatus status;
+
+  /// The SGT instant (as UTC wall-clock fields) this assessment was computed for.
+  final DateTime at;
+
+  /// The leg governing the warning:
+  /// - [LastTrainStatus.running] / [LastTrainStatus.soon]: leg with the earliest cutoff;
+  /// - [LastTrainStatus.missedTransfer]: first transfer leg (`> 0`) whose cutoff has passed;
+  /// - [LastTrainStatus.ended] / [LastTrainStatus.beforeFirst]: `0`.
+  final int bottleneck;
+
+  /// First and last scheduled departure for each leg on the active service day.
+  final List<DateTime> legFirsts;
+  final List<DateTime> legLasts;
+
+  /// Latest departure from the origin station that still catches each leg.
+  final List<DateTime> cutoffs;
+
+  /// Cumulative ride + transfer walk seconds from the origin to each leg's boarding station.
+  final List<int> elapsed;
+
+  /// Next first train from the origin station (when service has ended, not started, or a transfer
+  /// is missed).
+  final DateTime? nextFirst;
+
+  /// Latest departure from the origin station to complete the journey.
+  DateTime get lastDeparture => cutoffs[bottleneck];
+
+  /// Time left until [lastDeparture] (negative once missed).
+  Duration get remaining => lastDeparture.difference(at);
+
+  /// Time left until leg [i]'s cutoff (negative once missed).
+  Duration remainingFor(int i) => cutoffs[i].difference(at);
+
+  /// Estimated arrival time at leg [i]'s boarding station when leaving at [at].
+  DateTime arrivalAt(int i) => at.add(Duration(seconds: elapsed[i]));
+
+  bool get hasWarning => status != LastTrainStatus.running;
+  bool get isCatchable => status == LastTrainStatus.running || status == LastTrainStatus.soon;
+}
+
+typedef _ServiceWindow = ({int first, int last});
+typedef _JourneyDay = ({
+  List<DateTime> legFirsts,
+  List<DateTime> legLasts,
+  List<DateTime> cutoffs,
+  List<int> elapsed,
+  int bottleneck,
+});
+
+class _RouteNode {
+  const _RouteNode(this.prev, this.leg, this.seconds, this.count);
+  final _RouteNode? prev;
+  final Leg? leg;
+  final int seconds;
+  final int count;
+}
+
 class RailNetwork {
+  static final _weekMask = RegExp(r'^[01]{7}$');
+
   static RailNetwork decode(List<int> bytes) =>
       RailNetwork(jsonDecode(utf8.decode(gzip.decode(bytes))));
   RailNetwork(Json data) : calendar = data['calendar'], exceptions = data['exceptions'] {
@@ -117,12 +208,15 @@ class RailNetwork {
         }
       }
     }
-    for (final entry in calendar.values) {
-      if (!RegExp(r'^[01]{7}$').hasMatch(entry[2]) ||
-          DateTime.parse(entry[0]).isAfter(DateTime.parse(entry[1]))) {
+    for (final e in calendar.entries) {
+      final entry = e.value;
+      final String sStart = entry[0], sEnd = entry[1], mask = entry[2];
+      if (!_weekMask.hasMatch(mask) || DateTime.parse(sStart).isAfter(DateTime.parse(sEnd))) {
         throw const FormatException('Invalid service week');
       }
-      final end = int.parse(entry[1]);
+      final start = int.parse(sStart);
+      final end = int.parse(sEnd);
+      _calendarRows.add((id: e.key, start: start, end: end, mask: mask));
       if (end > validUntil) validUntil = end;
     }
     for (final path in data['paths']) {
@@ -160,7 +254,11 @@ class RailNetwork {
           duration += ride[k];
           final end = byCode[codes[k + 1]]!;
           stops.add(end);
-          if (a != end) (rides[a] ??= []).add(Leg(line, path['head'], List.of(stops), duration));
+          if (a != end) {
+            final leg = Leg(line, path['head'], List.of(stops), duration);
+            (rides[a] ??= []).add(leg);
+            (_directRides[(a, line, end)] ??= []).add(leg);
+          }
         }
       }
     }
@@ -186,6 +284,8 @@ class RailNetwork {
   /// The coastline in map units: land rings, and water (the river and bays) cut into them.
   final List<List<Offset>> land = [], water = [];
   final Map<Station, List<Leg>> rides = {};
+  final Map<(Station, String, Station), List<Leg>> _directRides = {};
+  final List<({String id, int start, int end, String mask})> _calendarRows = [];
   final Json calendar, exceptions;
   int validUntil = 0;
 
@@ -199,42 +299,77 @@ class RailNetwork {
   // changing trains can reach the same endpoint via the other side of the loop.
   bool _continuous(Leg a, Leg b) {
     if (a.line != b.line) return false;
-    for (final direct in rides[a.stops.first]!) {
-      if (direct.line != a.line ||
-          direct.stops.last != b.stops.last ||
-          direct.stops.length != a.stops.length + b.stops.length - 1) {
-        continue;
+    final candidates = _directRides[(a.stops.first, a.line, b.stops.last)];
+    if (candidates == null) return false;
+    final aStops = a.stops;
+    final bStops = b.stops;
+    final aLen = aStops.length;
+    final bLen = bStops.length;
+    final total = aLen + bLen - 1;
+    for (final direct in candidates) {
+      final dStops = direct.stops;
+      if (dStops.length != total) continue;
+      var match = true;
+      for (int i = 0; i < aLen; i++) {
+        if (dStops[i] != aStops[i]) {
+          match = false;
+          break;
+        }
       }
-      if (const ListEquality<Station>().equals(direct.stops, [...a.stops, ...b.stops.skip(1)])) {
-        return true;
+      if (!match) continue;
+      final offset = aLen - 1;
+      for (int i = 1; i < bLen; i++) {
+        if (dStops[offset + i] != bStops[i]) {
+          match = false;
+          break;
+        }
       }
+      if (match) return true;
     }
     return false;
   }
 
+  /// Walk assumed at an interchange whose data gives none.
+  static const defaultTransferWalk = 120;
+
+  /// Average wait for the next train after changing lines.
+  static const transferWait = 240;
+
+  /// What changing lines at [station] costs a journey: the walk between platforms plus the wait.
+  /// Without it, changes are free and the planner chains lines to save a minute.
+  static int transferSeconds(Station station) =>
+      (station.walk ?? defaultTransferWalk) + transferWait;
+
   // Each outgoing leg represents a single train, including loop and short-turn variants.
   Journey plan(Station from, Station to, {bool fewest = false}) {
     if (from == to) throw ArgumentError('Choose two different stations');
-    int compare(Journey a, Journey b) {
+    int compare(_RouteNode a, _RouteNode b) {
       final time = a.seconds.compareTo(b.seconds);
-      final changes = a.legs.length.compareTo(b.legs.length);
+      final changes = a.count.compareTo(b.count);
       return fewest ? (changes == 0 ? time : changes) : (time == 0 ? changes : time);
     }
 
-    final queue = PriorityQueue<Journey>(compare)..add(Journey([], 0));
+    final queue = PriorityQueue<_RouteNode>(compare)..add(const _RouteNode(null, null, 0, 0));
     final visited = <(Station, String)>{};
     while (queue.isNotEmpty) {
-      final path = queue.removeFirst();
-      final prev = path.legs.lastOrNull;
+      final node = queue.removeFirst();
+      final prev = node.leg;
       final here = prev?.stops.last ?? from;
-      if (here == to) return path;
+      if (here == to) {
+        final legs = <Leg>[];
+        for (_RouteNode? cur = node; cur != null && cur.leg != null; cur = cur.prev) {
+          legs.add(cur.leg!);
+        }
+        return Journey(legs.reversed.toList(), node.seconds);
+      }
       if (!visited.add((here, prev?.line ?? ''))) continue;
+      final nextCount = node.count + 1;
       for (final leg in rides[here]!) {
         if (visited.contains((leg.stops.last, leg.line))) continue;
         // Never split a continuous ride to avoid intermediate dwell time.
         if (prev != null && _continuous(prev, leg)) continue;
-        final walk = prev != null && prev.line != leg.line ? here.walk ?? 0 : 0;
-        queue.add(Journey([...path.legs, leg], path.seconds + leg.seconds + walk));
+        final change = prev != null && prev.line != leg.line ? transferSeconds(here) : 0;
+        queue.add(_RouteNode(node, leg, node.seconds + leg.seconds + change, nextCount));
       }
     }
     throw StateError('No route');
@@ -246,22 +381,21 @@ class RailNetwork {
     final date = dateKey(day);
     final active = <String>{};
     int? fallback;
+    final weekdayIdx = day.weekday - 1;
     if (date > validUntil) {
       // Use the last recurring service for this weekday, ignoring one-off overrides.
-      for (final row in calendar.values) {
-        if (row[0] == row[1] || row[2][day.weekday - 1] != '1') continue;
-        final last = DateTime.parse('${row[1]}T000000Z');
+      for (final row in _calendarRows) {
+        if (row.start == row.end || row.mask[weekdayIdx] != '1') continue;
+        final last = DateTime.parse('${row.end}T000000Z');
         final match = dateKey(last.subtract(Duration(days: (last.weekday - day.weekday) % 7)));
-        if (match >= int.parse(row[0]) && match > (fallback ?? 0)) fallback = match;
+        if (match >= row.start && match > (fallback ?? 0)) fallback = match;
       }
     }
-    for (final e in calendar.entries) {
-      final row = e.value;
-      if (fallback != null && row[0] == row[1]) continue;
-      if ((fallback ?? date) >= int.parse(row[0]) &&
-          (fallback ?? date) <= int.parse(row[1]) &&
-          row[2][day.weekday - 1] == '1') {
-        active.add(e.key);
+    final target = fallback ?? date;
+    for (final row in _calendarRows) {
+      if (fallback != null && row.start == row.end) continue;
+      if (target >= row.start && target <= row.end && row.mask[weekdayIdx] == '1') {
+        active.add(row.id);
       }
     }
     for (final e in ((exceptions['$date'] as Json?) ?? {}).entries) {
@@ -291,5 +425,253 @@ class RailNetwork {
     }
     return result
       ..sort((a, b) => a.line == b.line ? b.last.compareTo(a.last) : a.line.compareTo(b.line));
+  }
+
+  /// How far ahead of the last train a journey warns the rider.
+  static const Duration lastTrainWarningWindow = Duration(minutes: 30);
+
+  static bool _startsWith(List<Station> stops, List<Station> prefix) {
+    if (stops.length < prefix.length) return false;
+    for (int i = 0; i < prefix.length; i++) {
+      if (stops[i] != prefix[i]) return false;
+    }
+    return true;
+  }
+
+  int? _legDuration(String line, List<Station> stops) {
+    final candidates = _directRides[(stops.first, line, stops.last)];
+    if (candidates == null) return null;
+    for (final leg in candidates) {
+      if (leg.stops.length == stops.length && _startsWith(leg.stops, stops)) return leg.seconds;
+    }
+    return null;
+  }
+
+  /// Earliest and latest direct train leaving [stops.first] that travels all of [stops] on [line].
+  _ServiceWindow? _directWindow(String line, List<Station> stops, Set<String> active) {
+    final start = stops.first;
+    final nextName = stops[1].name;
+    int? first, last;
+    for (final e in start.times.entries) {
+      final parts = e.key.split('|');
+      if (parts[0] != line || parts[2] != nextName) continue;
+      final rows = (e.value as Json).entries.where((r) => active.contains(r.key));
+      if (rows.isEmpty) continue;
+      final towards = parts[1];
+      final target = stations[towards];
+      bool covers;
+      if (target != null) {
+        final direct = _directRides[(start, line, target)];
+        covers = direct != null && direct.any((r) => _startsWith(r.stops, stops));
+      } else {
+        final fromStart = rides[start];
+        covers =
+            fromStart != null &&
+            fromStart.any(
+              (r) => r.line == line && r.head == towards && _startsWith(r.stops, stops),
+            );
+        // Dhoby Ghaut branch trains joining the Circle Line Anticlockwise loop share the loop's
+        // headsign even though the loop path starts at Promenade.
+        if (!covers &&
+            line == 'CC' &&
+            towards == 'Anticlockwise' &&
+            (start.name == 'Dhoby Ghaut' ||
+                start.name == 'Bras Basah' ||
+                start.name == 'Esplanade')) {
+          final promenadeIdx = stops.indexWhere((s) => s.name == 'Promenade');
+          covers =
+              promenadeIdx < 0 ||
+              promenadeIdx == stops.length - 1 ||
+              stops[promenadeIdx + 1].name == 'Nicoll Highway';
+        }
+      }
+      if (!covers) continue;
+      final rowFirst = rows.map((r) => r.value[0] as int).min;
+      final rowLast = rows.map((r) => r.value[1] as int).max;
+      first = first == null ? rowFirst : math.min(first, rowFirst);
+      last = last == null ? rowLast : math.max(last, rowLast);
+    }
+    return first == null ? null : (first: first, last: last!);
+  }
+
+  /// Operating window for [leg], including the Circle Line Promenade shuttle-to-loop handoff
+  /// when through-trains from the Dhoby Ghaut branch have stopped for the day or weekend.
+  _ServiceWindow? _legWindow(Leg leg, Set<String> active) {
+    var window = _directWindow(leg.line, leg.stops, active);
+    if (leg.line == 'CC') {
+      final promenade = stations['Promenade'];
+      final idx = promenade == null ? -1 : leg.stops.indexOf(promenade);
+      if (idx > 0 && idx < leg.stops.length - 1) {
+        final part1 = leg.stops.sublist(0, idx + 1);
+        final part2 = leg.stops.sublist(idx);
+        final w1 = _directWindow('CC', part1, active);
+        final w2 = _directWindow('CC', part2, active);
+        final dur1 = _legDuration('CC', part1);
+        if (w1 != null && w2 != null && dur1 != null) {
+          final sFirst = math.max(w1.first, w2.first - dur1);
+          final sLast = math.min(w1.last, w2.last - dur1);
+          if (sFirst <= sLast) {
+            window = window == null
+                ? (first: sFirst, last: sLast)
+                : (first: math.min(window.first, sFirst), last: math.max(window.last, sLast));
+          }
+        }
+      }
+    }
+    return window;
+  }
+
+  _JourneyDay? _journeyDay(Journey journey, DateTime day) {
+    final active = services(day);
+    final legs = journey.legs;
+    final legFirsts = <DateTime>[];
+    final legLasts = <DateTime>[];
+    final cutoffs = <DateTime>[];
+    final elapsed = <int>[];
+    int total = 0;
+    int bottleneck = 0;
+    for (int i = 0; i < legs.length; i++) {
+      final leg = legs[i];
+      if (i > 0) {
+        final prev = legs[i - 1];
+        total += prev.seconds + (prev.line != leg.line ? (leg.stops.first.walk ?? 0) : 0);
+      }
+      final window = _legWindow(leg, active);
+      if (window == null) return null;
+      final first = day.add(Duration(seconds: window.first));
+      final last = day.add(Duration(seconds: window.last));
+      final cutoff = last.subtract(Duration(seconds: total));
+      elapsed.add(total);
+      legFirsts.add(first);
+      legLasts.add(last);
+      cutoffs.add(cutoff);
+      if (cutoff.isBefore(cutoffs[bottleneck])) bottleneck = i;
+    }
+    return (
+      legFirsts: legFirsts,
+      legLasts: legLasts,
+      cutoffs: cutoffs,
+      elapsed: elapsed,
+      bottleneck: bottleneck,
+    );
+  }
+
+  JourneyLastTrain _fromDay(
+    _JourneyDay plan, {
+    required LastTrainStatus status,
+    required DateTime at,
+    required int bottleneck,
+    DateTime? nextFirst,
+  }) => JourneyLastTrain(
+    status: status,
+    at: at,
+    bottleneck: bottleneck,
+    legFirsts: plan.legFirsts,
+    legLasts: plan.legLasts,
+    cutoffs: plan.cutoffs,
+    elapsed: plan.elapsed,
+    nextFirst: nextFirst,
+  );
+
+  /// Assesses whether [journey] can still be completed at [at] (SGT; defaults to [now]) or if a
+  /// last-train warning applies.
+  JourneyLastTrain? lastTrain(
+    Journey journey, {
+    DateTime? at,
+    Duration warningWindow = lastTrainWarningWindow,
+  }) {
+    final raw = at ?? now();
+    final t = DateTime.utc(raw.year, raw.month, raw.day, raw.hour, raw.minute, raw.second);
+    final today = DateTime.utc(t.year, t.month, t.day);
+    final yesterday = today.subtract(const Duration(days: 1));
+    final tomorrow = today.add(const Duration(days: 1));
+
+    final yPlan = _journeyDay(journey, yesterday);
+    final tPlan = _journeyDay(journey, today);
+
+    // 1. After midnight while yesterday's service is still running for this journey.
+    if (yPlan != null) {
+      final yCutoff = yPlan.cutoffs[yPlan.bottleneck];
+      if (!t.isAfter(yCutoff)) {
+        final remaining = yCutoff.difference(t);
+        return _fromDay(
+          yPlan,
+          status: remaining <= warningWindow ? LastTrainStatus.soon : LastTrainStatus.running,
+          at: t,
+          bottleneck: yPlan.bottleneck,
+        );
+      }
+      if (!t.isAfter(yPlan.legLasts.first)) {
+        final firstMissed = _firstMissedTransfer(yPlan, t);
+        return _fromDay(
+          yPlan,
+          status: LastTrainStatus.missedTransfer,
+          at: t,
+          bottleneck: firstMissed,
+          nextFirst: tPlan?.legFirsts.first,
+        );
+      }
+    }
+
+    if (tPlan == null) return null;
+
+    // 2. Overnight shutdown between yesterday's last train and today's first train.
+    if (t.isBefore(tPlan.legFirsts.first)) {
+      if (yPlan == null ||
+          tPlan.legFirsts.first.difference(t) < t.difference(yPlan.legLasts.first)) {
+        return _fromDay(
+          tPlan,
+          status: LastTrainStatus.beforeFirst,
+          at: t,
+          bottleneck: 0,
+          nextFirst: tPlan.legFirsts.first,
+        );
+      }
+      return _fromDay(
+        yPlan,
+        status: LastTrainStatus.ended,
+        at: t,
+        bottleneck: 0,
+        nextFirst: tPlan.legFirsts.first,
+      );
+    }
+
+    // 3. Today's service is still catchable.
+    final tCutoff = tPlan.cutoffs[tPlan.bottleneck];
+    if (!t.isAfter(tCutoff)) {
+      final remaining = tCutoff.difference(t);
+      return _fromDay(
+        tPlan,
+        status: remaining <= warningWindow ? LastTrainStatus.soon : LastTrainStatus.running,
+        at: t,
+        bottleneck: tPlan.bottleneck,
+      );
+    }
+
+    // 4. Past today's cutoff: either a connecting transfer will be missed, or origin has ended.
+    final nextFirst = _journeyDay(journey, tomorrow)?.legFirsts.first;
+    if (!t.isAfter(tPlan.legLasts.first)) {
+      return _fromDay(
+        tPlan,
+        status: LastTrainStatus.missedTransfer,
+        at: t,
+        bottleneck: _firstMissedTransfer(tPlan, t),
+        nextFirst: nextFirst,
+      );
+    }
+    return _fromDay(
+      tPlan,
+      status: LastTrainStatus.ended,
+      at: t,
+      bottleneck: 0,
+      nextFirst: nextFirst,
+    );
+  }
+
+  static int _firstMissedTransfer(_JourneyDay plan, DateTime t) {
+    for (int i = 1; i < plan.cutoffs.length; i++) {
+      if (t.isAfter(plan.cutoffs[i])) return i;
+    }
+    return plan.bottleneck;
   }
 }
