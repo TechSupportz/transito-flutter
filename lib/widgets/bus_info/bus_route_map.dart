@@ -39,6 +39,7 @@ class BusRouteMap extends StatefulWidget {
     required this.topInset,
     required this.routeColor,
     required this.onStopTap,
+    this.onGesture,
     this.currentStopCode,
     this.selectedStopIndex,
     this.busLocation,
@@ -57,6 +58,9 @@ class BusRouteMap extends StatefulWidget {
   /// The route line colour. It ignores the app theme because OneMap tile colours do too.
   final Color routeColor;
   final ValueChanged<int> onStopTap;
+
+  /// Called as the user pans, zooms or rotates the map, on every frame it moves.
+  final VoidCallback? onGesture;
   final String? currentStopCode;
   final int? selectedStopIndex;
   final LatLng? busLocation;
@@ -308,6 +312,7 @@ class _BusRouteMapState extends State<BusRouteMap> with TickerProviderStateMixin
               _scheduleFit();
             },
             onPositionChanged: (camera, hasGesture) {
+              if (hasGesture) widget.onGesture?.call();
               final showIcons = camera.zoom >= 16;
               final arrowZoom = camera.zoom.round();
               if ((hasGesture && !_awayFromOverview) ||

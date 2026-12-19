@@ -110,9 +110,15 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
     stiffness: _settleFrequency * _settleFrequency,
   );
 
-  /// Pointers on the sheet, and whether they are dragging its list rather than its header.
+  /// The iOS sheet curve and its length, for moves the app makes rather than a finger.
+  static const _moveCurve = Cubic(0.32, 0.72, 0, 1);
+  static const _moveDuration = Duration(milliseconds: 500);
+
+  /// Pointers on the sheet, whether they are dragging its list, and whether a touch caught a move
+  /// mid-flight.
   final _pointers = <int, VelocityTracker>{};
   bool _listDragging = false;
+  bool _caught = false;
 
   /// Bumped by every programmatic move and drag, so an animation they replace can't act on arrival.
   int _sheetGeneration = 0;
@@ -613,6 +619,15 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
     if (_isExpanded) _animateSheet(_SheetStop.half);
   }
 
+  /// Lowers the sheet to its compact stop while the map is panned or zoomed, so the map has the
+  /// screen.
+  void _yieldToMap() {
+    final compact = _sizeOf(_SheetStop.compact);
+    if (!_drawer.isAttached || compact >= _sizeOf(_SheetStop.half)) return;
+    if (_sheetTarget == _SheetStop.compact || _drawer.size <= compact + 0.005) return;
+    _animateSheet(_SheetStop.compact);
+  }
+
   void _onCameraRequest() {
     if (_map.focus == null) _collapseForOverview();
   }
@@ -622,12 +637,13 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
     _settle.stop();
     _sheetTarget = stop;
     final generation = ++_sheetGeneration;
+    _settle.value = _drawer.size;
     unawaited(
-      _drawer
+      _settle
           .animateTo(
             _sizeOf(stop),
-            duration: const Duration(milliseconds: 350),
-            curve: Curves.easeInOutCubicEmphasized,
+            duration: _moveDuration,
+            curve: _moveCurve,
           )
           .then((_) => _onSheetArrived(stop, generation)),
     );
@@ -735,6 +751,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
                     topInset: topInset,
                     routeColor: _routeColor(context.watch<AppColors>()),
                     onStopTap: _selectStop,
+                    onGesture: _yieldToMap,
                     selectedStopIndex: _selectedStopIndex,
                     currentStopCode: widget.currentStopCode,
                     busLocation: nextBus?.location,
@@ -807,11 +824,17 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
                                           ? _switchDirection
                                           : null,
                                     ),
-                                    Divider(
-                                      height: 1,
-                                      indent: 16,
-                                      endIndent: 16,
-                                      color: scheme.outlineVariant.withValues(alpha: 0.5),
+                                    // Marks the start of the stops, so it fades with them.
+                                    ListenableBuilder(
+                                      listenable: _drawer,
+                                      builder: (context, child) =>
+                                          Opacity(opacity: _stopListOpacity, child: child),
+                                      child: Divider(
+                                        height: 1,
+                                        indent: 16,
+                                        endIndent: 16,
+                                        color: scheme.outlineVariant.withValues(alpha: 0.5),
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -940,6 +963,7 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
   /// drag of the list itself does.
   void _startSheetDrag(DragStartDetails details) {
     _revealGeneration++;
+    _caught = false;
     _holdSheet();
     _pendingScrollIndex = null;
     // Otherwise a row measured during the drag would retarget the cancelled reveal
@@ -983,7 +1007,11 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
   void _settleSheet(DragEndDetails details) => _releaseSheet(details.primaryVelocity ?? 0);
 
   void _onPointerDown(PointerDownEvent event) {
-    if (_pointers.isEmpty) _listDragging = false;
+    if (_pointers.isEmpty) {
+      _listDragging = false;
+      _caught = _settle.isAnimating;
+    }
+    if (_settle.isAnimating) _holdSheet();
     _pointers[event.pointer] = VelocityTracker.withKind(event.kind)
       ..addPosition(event.timeStamp, event.position);
   }
@@ -995,14 +1023,23 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
   /// which moves at a constant speed and stops dead.
   void _onPointerEnd(PointerEvent event) {
     final tracker = _pointers.remove(event.pointer);
-    if (_pointers.isNotEmpty || !_listDragging) return;
-    _listDragging = false;
-    final velocity = event is PointerUpEvent
+    if (_pointers.isNotEmpty) return;
+    final settle = _listDragging || _caught;
+    final velocity = _listDragging && event is PointerUpEvent
         ? tracker?.getVelocity().pixelsPerSecond.dy ?? 0.0
         : 0.0;
+    _listDragging = false;
+    _caught = false;
+    if (!settle) return;
     // The list handles this event after the listener does, so take over once it has
     scheduleMicrotask(() {
-      if (!mounted || !_drawer.isAttached) return;
+      if (!mounted ||
+          !_drawer.isAttached ||
+          _pointers.isNotEmpty ||
+          _settle.isAnimating ||
+          _sheetTarget != null) {
+        return;
+      }
       final size = _drawer.size;
       // At a stop the drag only scrolled the list, which keeps its own momentum
       if (_SheetStop.values.any((stop) => (_sizeOf(stop) - size).abs() < 0.0005)) return;
@@ -1025,6 +1062,8 @@ class _BusServiceInfoScreenState extends State<BusServiceInfoScreen>
     final limit = _settleFrequency * (target - size).abs();
     _sheetTarget = stop;
     final generation = ++_sheetGeneration;
+    // Stops Flutter's ballistic snap before the next frame can tick it.
+    _settle.value = size;
     unawaited(
       _settle
           .animateWith(

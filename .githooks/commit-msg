@@ -1,6 +1,6 @@
 #!/bin/sh
-# Enforces the commit conventions: no AI co-author trailer, and an emoji-led subject.
-# Enable once per clone: git config core.hooksPath .githooks
+# emoji-git-commit commit-msg hook: no AI co-author trailer, and an emoji-led subject.
+# Installed by the emoji-git-commit skill (scripts/install-hook.sh); edit the skill's copy, not this one.
 msg_file="$1"
 
 # Checked first, so Merge/Revert/fixup commits cannot carry an AI trailer either.
